@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/st3fan/omlx-gateway/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/st3fan/omlx-gateway/actions/workflows/ci.yml)
 
-Use one OpenAI-compatible endpoint for model discovery and Chat Completions across your [oMLX](https://github.com/jundot/omlx) servers. **For local use only. Do not expose the gateway publicly.**
+Use one OpenAI-compatible endpoint for model discovery, chat and [text completions](#text-completions) across your [oMLX](https://github.com/jundot/omlx) servers. **For local use only. Do not expose the gateway publicly.**
 
 ## Configuring OpenCode
 
@@ -121,6 +121,30 @@ docker compose logs gateway
 ```
 
 See [image tags](TECHNOLOGY.md#packaging-and-distribution) and [testing](TECHNOLOGY.md#testing-strategy).
+
+## Text completions
+
+`POST /v1/completions` continues a single raw string. Use a [local build](#running-locally) or the `:develop` image from `main`. The `:0.2.0` image predates this endpoint.
+
+Use the client variables [above](#configuring-opencode) and replace `MacBookPro/Qwen3-8B` with an ID from `GET /v1/models` whose `model_type` is `llm`. Read the generated text from `choices[0].text`:
+
+```sh
+curl -sS "$OMLX_GATEWAY_BASE_URL/completions" \
+  -H "Authorization: Bearer $OMLX_GATEWAY_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"MacBookPro/Qwen3-8B","prompt":"def square(x):\n    return ","max_tokens":16}'
+```
+
+To stream the text as server-sent events until `data: [DONE]`, set `stream` to `true` and disable curl buffering with `-N`:
+
+```sh
+curl -sSN "$OMLX_GATEWAY_BASE_URL/completions" \
+  -H "Authorization: Bearer $OMLX_GATEWAY_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"MacBookPro/Qwen3-8B","prompt":"def square(x):\n    return ","max_tokens":16,"stream":true}'
+```
+
+The gateway forwards `prompt` and generation settings unchanged. For fill-in-the-middle, include your model’s markers and both sides of the cursor in `prompt`. The gateway rejects batches, token arrays and a separate `suffix`.
 
 ## Disclaimer
 

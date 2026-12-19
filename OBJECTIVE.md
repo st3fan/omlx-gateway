@@ -18,21 +18,22 @@ Treat every request as untrusted, even behind Caddy or a Cloudflare Tunnel. Auth
 | Endpoint | Access | Purpose |
 | --- | --- | --- |
 | `GET /v1/models` | Gateway bearer key | List available chat models |
-| `POST /v1/chat/completions` | Gateway bearer key | Run inference on the requested model |
+| `POST /v1/chat/completions` | Gateway bearer key | Generate a reply to chat messages |
+| `POST /v1/completions` | Gateway bearer key | Continue one raw text prompt on an `llm` model |
 | `GET /healthz` | Internal only | Check that the gateway is running |
 
 Deny all other operations by default. Keep the gateway stateless. Retain no inference data and emit no metrics or telemetry.
 
 On every successful startup, print one stdout summary listing each server’s hostname, available models and the last two characters of its upstream API key. Mask keys of two characters or fewer completely. Treat startup output as private.
 
-For local debugging, allow one stdout summary per request: method, matched route or `unmatched`, status and time to response headers. Only routed chats may also include the escaped catalog model ID and a fixed backend label.
+For local debugging, allow one stdout summary per request: method, matched route or `unmatched`, status and time to response headers. Only routed chat and text completions may also include the escaped catalog model ID and a fixed backend label.
 
 The startup hostname and key suffix are the only exceptions to the ban on logging addresses and credentials. Keep both out of request logs, errors and client responses. Never log any part of the gateway key, raw URLs, queries, headers, payloads or raw errors.
 
-Version 0.1.0 is for local use. Keep the host port on loopback, including when running in Docker. It supports one client key and the two `/v1` routes. Separate client keys, internal health checks and public access remain future work.
+The gateway currently supports local use with one client key for all `/v1` routes. Keep the host port on loopback, including when running in Docker. Separate client keys, internal health checks and public access remain future work.
 
 ## Direction and non-goals
 
-Specialize in oMLX. Start with the subset of OpenAI model discovery and Chat Completions that oMLX supports. Use real coding-agent workflows to judge compatibility. Expand the public API only when a concrete client need justifies it.
+Specialize in the OpenAI model discovery, chat and text completion features that oMLX supports. Leave prompt formatting to clients, including fill-in-the-middle markers for inline code completion. Use real coding-agent workflows to judge compatibility. Expand the public API only when a concrete client need justifies it.
 
 The initial scope excludes other providers and protocols, full OpenAI API coverage, automatic model selection, model management, dashboards, administration APIs, per-key accounting, quotas, and permission tiers.

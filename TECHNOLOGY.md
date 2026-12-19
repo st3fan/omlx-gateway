@@ -8,12 +8,13 @@ Use stable Rust and Cargo. Serve HTTP requests with Axum on Tokio and use reqwes
 
 Use Serde and `serde_json` to parse the fields the gateway needs for discovery, routing, and validation. Both clients and oMLX already speak the same protocol. Rebuilding a complete request from SDK types can discard oMLX extensions such as `chat_template_kwargs` or add defaults the client never sent.
 
-Authenticate clients on both public routes. Use the configured upstream's credentials for outbound requests. Never forward the client's bearer key or expose upstream addresses and credentials in errors or response headers.
+Authenticate clients on every public route. Use the configured upstream's credentials for outbound requests. Never forward the client's bearer key or expose upstream addresses and credentials in errors or response headers.
 
 - For `GET /v1/models`, preserve IDs and aliases by default. When a server has a prefix, publish `prefix/original-id`. Check for duplicate public IDs across all advertisements before filtering for chat capability. Preserve metadata such as `model_type` and `max_model_len`.
-- For `POST /v1/chat/completions`, enforce a body size limit and validate the JSON. Require exactly one top-level `model` field. Look up the exact public ID in the merged catalog and reject unknown or ambiguous IDs. Never infer a destination by splitting the ID.
+- For `POST /v1/chat/completions` and `POST /v1/completions`, require a JSON object with exactly one top-level `model` string. Look up the exact public ID in the merged catalog and reject unknown or ambiguous IDs. Never infer a destination by splitting the ID.
+- Route raw text completions only to `llm` models. Require one string `prompt` and a boolean `stream` if present. Reject batches, token arrays and a separate `suffix`. Leave prompt formatting and generation settings to the client.
 - Forward unprefixed requests and successful responses byte for byte. On prefixed routes, replace only the top-level `model` token with the original ID on the request and the client-selected ID on the response, even when oMLX resolves an alias. Preserve other bytes, including tool arguments. Process server-sent events individually, passing through comments, events without `model` and `[DONE]`.
-- Limit each prefixed upstream JSON completion and each individual stream event to 4 MiB. Reject malformed or oversized completions with a generic 502. Abort an already started stream on invalid data. Never buffer a whole stream.
+- For prefixed chat and all text completions, limit each upstream JSON response or individual stream event to 4 MiB. Check even unprefixed text responses because oMLX can return an error after sending a keepalive with HTTP 200. Return a generic 502 for malformed or oversized responses and upstream error objects. Abort an already started stream on invalid data. Never buffer a whole stream.
 
 Keep `openai-protocol` out of the runtime unless a specific validation requirement calls for deeper protocol parsing.
 
@@ -21,7 +22,7 @@ Keep `openai-protocol` out of the runtime unless a specific validation requireme
 
 Use one independent gateway key and one or more oMLX origins. At startup, read `OMLX<N>_ENDPOINT` and `OMLX<N>_API_KEY` pairs and optional `OMLX<N>_PREFIX` labels from the environment. Require consecutive numbers from 1 without leading zeros. Validate all settings before sending requests. Report configuration errors by variable name without including values.
 
-Discover all catalogs concurrently with a 15-second timeout per server. Merge in numeric server order regardless of response order. Require every catalog before serving, since a missing catalog could hide a duplicate ID. The catalog stays fixed until restart. Limit each catalog and each chat request to 4 MiB. Use a 10-second connection timeout and a 120-second upstream read timeout, without redirects, retries or failover.
+Discover all catalogs concurrently with a 15-second timeout per server. Merge in numeric server order regardless of response order. Require every catalog before serving, since a missing catalog could hide a duplicate ID. The catalog stays fixed until restart. Limit each catalog and each inference request to 4 MiB. Use a 10-second connection timeout and a 120-second upstream read timeout, without redirects, retries or failover.
 
 ### Startup and request logging
 
@@ -29,7 +30,7 @@ After discovery and listener binding both succeed, the executable always prints 
 
 For each server, print only the hostname parsed from `OMLX<N>_ENDPOINT` and a masked hint such as `key=…7x` showing the last two characters of `OMLX<N>_API_KEY`. Mask the entire key if it has two characters or fewer. Never print any part of `GATEWAY_API_KEY` or a raw endpoint URL. Keep upstream hostnames and key hints confined to this summary. Redact them before sharing logs.
 
-Write one stdout line per request, including rejections, when headers are ready. Limit it to the method, matched route or `unmatched`, status and milliseconds to headers. For routed chats only, add the escaped catalog ID and the numbered backend label (`omlx1`, `omlx2`, etc.). Never include raw URLs, queries, headers, credentials, addresses, payloads or raw errors. Do not collect metrics or telemetry.
+Write one stdout line per request, including rejections, when headers are ready. Limit it to the method, matched route or `unmatched`, status and milliseconds to headers. For routed chat and text completions only, add the escaped catalog ID and the numbered backend label (`omlx1`, `omlx2`, etc.). Never include raw URLs, queries, headers, credentials, addresses, payloads or raw errors. Do not collect metrics or telemetry.
 
 ## Packaging and distribution
 
@@ -52,14 +53,14 @@ The default suite must run offline, even when live credentials are present. Live
 Every pull request, push to `main` and published stable release runs `cargo fmt --check`, `cargo fetch --locked`, `cargo clippy --frozen --all-targets -- -D warnings`, `cargo build --frozen` and `cargo test --frozen`. After fetching dependencies, the Rust checks need no external services, models or credentials. Use synthetic data to test the [gateway contract](OBJECTIVE.md) at two levels:
 
 - Check configuration, key validation and catalog merging. Preserve chat model IDs and aliases, exclude non-chat models, and reject unknown or ambiguous IDs. Check that a duplicate disappears from the catalog without affecting unrelated models.
-- Run integration tests with one, two and three local mock oMLX servers. Verify that `GET /v1/models` preserves numeric order when servers reply out of order and `POST /v1/chat/completions` reaches only the selected server. For rejected requests, assert that no server receives a chat request.
+- Run integration tests with one, two and three local mock oMLX servers. Verify that `GET /v1/models` preserves numeric order when servers reply out of order and each completion request reaches only the selected server and route. Check raw prompts, generated text and generation settings byte for byte. Assert that the gateway never forwards requests it rejects.
 
 Use `async-openai` as a test-only client to check standard OpenAI compatibility. Also send raw JSON fixtures with oMLX extensions and compare the bytes received by the mock with those sent by the client. Check that prefixes distinguish identical upstream IDs, literal collisions remain unavailable and only the top-level model value changes in either direction. Test split and combined events with a mock that reports a resolved alias.
 
 Use the mock servers to exercise cases that are hard to reproduce safely on live hardware:
 
 - Capture binary startup with synthetic hosts and keys. Check that the summary appears once on success and never on failure. Verify each hostname and masked suffix, including full masking for short keys. Keep real hostnames and key hints out of test reports and CI artifacts.
-- Check both public routes with valid, missing, invalid and duplicate bearer headers. Keep client keys separate from upstream credentials. Verify that errors, request logs and HTTP responses reveal neither credentials nor upstream addresses, including the startup hints. When multiple keys are supported, verify that revoking one leaves another working.
+- Check every public route with valid, missing, invalid and duplicate bearer headers. Keep client keys separate from upstream credentials. Verify that errors, request logs and HTTP responses reveal neither credentials nor upstream addresses, including the startup hints. When multiple keys are supported, verify that revoking one leaves another working.
 - Check internal `GET /healthz` and deny unlisted routes and methods. Test timeouts, unavailable servers, malformed upstream responses, and client disconnects without disrupting a real server.
 - Cover ordinary JSON replies, streamed responses, and tool calls with tool results. Have the mock send one event and hold the stream open. Require the client to receive that event within a timeout before letting the mock finish. This catches buffering that a final-response comparison would miss.
 
