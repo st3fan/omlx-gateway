@@ -1,10 +1,12 @@
 # ![oMLX Gateway: One endpoint. All your models.](.github/omlx-gateway-header.png)
 
-Use one OpenAI-compatible base URL for two oMLX servers. Change only `model` to switch servers. Version 0.1.0 listens on loopback for local testing. **Do not expose it publicly.**
+[![CI](https://github.com/st3fan/omlx-gateway/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/st3fan/omlx-gateway/actions/workflows/ci.yml)
+
+Use one OpenAI-compatible base URL for two oMLX servers. Change only `model` to switch servers. Version 0.1.0 is for local testing. **Do not expose it publicly.**
 
 ## Run locally
 
-Install stable Rust and Cargo. Set these five environment variables privately before starting the gateway:
+Set these five environment variables privately before starting the gateway:
 
 | Variable | Value |
 | --- | --- |
@@ -12,7 +14,37 @@ Install stable Rust and Cargo. Set these five environment variables privately be
 | `OMLX1_API_KEY`, `OMLX2_API_KEY` | Each server's own inference key |
 | `GATEWAY_API_KEY` | A strong, independent bearer key for the client. Do not reuse an upstream key. |
 
-Run `cargo run --release`. The gateway fetches both catalogs before listening on `127.0.0.1:8080`. If either lookup fails, startup stops. Restart after changing models, aliases or keys.
+The gateway fetches both catalogs before listening. If either lookup fails, startup stops. Restart after changing models, aliases or keys.
+
+### Docker
+
+Use the development image from `main` on Linux AMD64 or ARM64. Both upstream URLs must work from inside the container. On Docker Desktop, use `host.docker.internal` for a server on the host instead of `127.0.0.1`.
+
+```sh
+docker run --rm --read-only --cap-drop=ALL -p 127.0.0.1:8080:8080 \
+  -e GATEWAY_API_KEY \
+  -e OMLX1_ENDPOINT -e OMLX1_API_KEY \
+  -e OMLX2_ENDPOINT -e OMLX2_API_KEY \
+  ghcr.io/st3fan/omlx-gateway:develop
+```
+
+The image sets `GATEWAY_BIND_ADDR=0.0.0.0:8080` inside the container. Keep the host port on loopback as shown. Other containers on the same Docker network can still reach the gateway, so use a trusted network.
+
+### From source
+
+Install stable Rust and Cargo, then run `cargo run --release`. The native executable defaults to `127.0.0.1:8080`. Set `GATEWAY_BIND_ADDR` to another loopback `IP:port` if needed.
+
+## CI and image tags
+
+Every pull request builds and tests the gateway and Docker image on both architectures against two local mock oMLX servers. CI uses synthetic responses and never needs live server credentials.
+
+| Event | Tags published to `ghcr.io/st3fan/omlx-gateway` after checks pass |
+| --- | --- |
+| Pull request | None |
+| Push to `main` | `develop` only |
+| Publish a stable GitHub Release, e.g. `v0.2.0` or `0.2.0` | `0.2.0` and `latest`, both pointing to the same image |
+
+Drafts, prereleases and Git tag pushes alone do not publish images.
 
 ## Switch models
 

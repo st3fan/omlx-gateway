@@ -23,7 +23,7 @@ Treat every request as untrusted, even behind Caddy or a Cloudflare Tunnel. Auth
 
 Deny all other operations by default. Keep the gateway stateless. Retain no inference data and emit no metrics or telemetry. For local debugging, allow one stdout summary per request: method, matched route or `unmatched`, status and time to response headers. Only routed chats may also include the escaped catalog model ID and a fixed backend label. Never log raw URLs, queries, headers, credentials, addresses, payloads or raw errors.
 
-Version 0.1.0 is a loopback-only step toward this objective. It supports one client key and the two `/v1` routes. Separate client keys, internal health checks and public access remain future work.
+Version 0.1.0 is for local use. Keep the host port on loopback, including when running in Docker. It supports one client key and the two `/v1` routes. Separate client keys, internal health checks and public access remain future work.
 
 ## Direction and non-goals
 

@@ -1,6 +1,6 @@
 mod common;
 
-use std::{convert::Infallible, process::Command, sync::Arc, time::Duration};
+use std::{convert::Infallible, net::Ipv4Addr, process::Command, sync::Arc, time::Duration};
 
 use async_openai::config::OpenAIConfig;
 use axum::{
@@ -73,9 +73,11 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn new() -> Self {
-        let (tx, mut calls) = mpsc::unbounded_channel();
-        let finish = Arc::new(Notify::new());
+    async fn mocks(
+        host: Ipv4Addr,
+        tx: mpsc::UnboundedSender<Call>,
+        finish: Arc<Notify>,
+    ) -> [(String, String); 2] {
         let mut servers = Vec::new();
         for (server, key, models) in [
             (
@@ -130,9 +132,16 @@ impl Fixture {
             let app = Router::new()
                 .route("/v1/models", list)
                 .route("/v1/chat/completions", chat);
-            servers.push((serve(app).await, key.to_owned()));
+            servers.push((common::serve_on(app, host).await, key.to_owned()));
         }
-        let app = gateway(KEY, servers.try_into().unwrap()).await.unwrap();
+        servers.try_into().unwrap()
+    }
+
+    async fn new() -> Self {
+        let (tx, mut calls) = mpsc::unbounded_channel();
+        let finish = Arc::new(Notify::new());
+        let servers = Self::mocks(Ipv4Addr::LOCALHOST, tx, finish.clone()).await;
+        let app = gateway(KEY, servers).await.unwrap();
         let mut seen = Vec::new();
         for _ in 0..2 {
             let call = calls.try_recv().unwrap();
@@ -165,6 +174,101 @@ impl Fixture {
         self.client
             .post(format!("{}/v1/chat/completions", self.base))
             .bearer_auth(KEY)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Linux Docker and the locally built omlx-gateway:ci image"]
+async fn docker_smoke() {
+    fn docker(args: &[&str]) -> String {
+        let output = Command::new("docker").args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    struct Container(String);
+    impl Drop for Container {
+        fn drop(&mut self) {
+            let _ = Command::new("docker").args(["rm", "-f", &self.0]).output();
+        }
+    }
+
+    let bridge = docker(&[
+        "network",
+        "inspect",
+        "bridge",
+        "--format",
+        "{{(index .IPAM.Config 0).Gateway}}",
+    ]);
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let [(one, _), (two, _)] =
+        Fixture::mocks(bridge.parse().unwrap(), tx, Arc::new(Notify::new())).await;
+    let container = Container(docker(&[
+        "run",
+        "--pull=never",
+        "--detach",
+        "--read-only",
+        "--cap-drop=ALL",
+        "-p",
+        "127.0.0.1::8080",
+        "-e",
+        &format!("OMLX1_ENDPOINT={one}"),
+        "-e",
+        &format!("OMLX1_API_KEY={FIRST}"),
+        "-e",
+        &format!("OMLX2_ENDPOINT={two}"),
+        "-e",
+        &format!("OMLX2_API_KEY={SECOND}"),
+        "-e",
+        &format!("GATEWAY_API_KEY={KEY}"),
+        "omlx-gateway:ci",
+    ]));
+    let address = docker(&["port", &container.0, "8080/tcp"]);
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://{address}/v1/models");
+    // Docker publishes the port before discovery finishes and the gateway starts listening.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(response) = client.get(&url).send().await {
+                assert_eq!(response.status(), 401);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("container did not start");
+    let listing: Value = client
+        .get(&url)
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        listing["data"],
+        json!([
+            model("small", "llm"),
+            model("alias\nquoted\"", "vlm"),
+            model("big", "vlm")
+        ])
+    );
+    for _ in 0..2 {
+        let call = calls.try_recv().unwrap();
+        let key = if call.server == 1 { FIRST } else { SECOND };
+        assert_eq!(call.headers["authorization"], format!("Bearer {key}"));
     }
 }
 
