@@ -1,4 +1,4 @@
-# oMLX Gateway
+# ![oMLX Gateway: One endpoint. All your models.](.github/omlx-gateway-header.png)
 
 Use one OpenAI-compatible base URL for two oMLX servers. Change only `model` to switch servers. Version 0.1.0 listens on loopback for local testing. **Do not expose it publicly.**
 
