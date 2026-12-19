@@ -1,0 +1,30 @@
+# oMLX Gateway objective
+
+## Purpose and audience
+
+Give developers who run their own oMLX servers one secure, OpenAI-compatible endpoint for their coding agents. A developer running small models on one Mac and large models on another should be able to switch models from anywhere without changing the agent's base URL or exposing either server directly.
+
+## Desired outcomes
+
+- Clients see one catalog of chat-capable models across all configured oMLX servers. Preserve the IDs and aliases that oMLX advertises.
+- The client chooses a model by ID. Route the request only to the server that advertises it. If several servers advertise the same ID, omit it from the catalog and reject requests for it until the operator makes it unique. Never substitute another model.
+- OpenCode and Pi can use models on any server. Preserve ordinary and streamed chat responses and tool calls for models that support them.
+- Operators can issue and revoke a separate API key for each client through local configuration. All valid keys grant the same access. Revoking one leaves the others working.
+
+## Security and privacy
+
+Treat every request as untrusted, even behind Caddy or a Cloudflare Tunnel. Authenticate clients at the gateway and keep upstream addresses, credentials, and administration private. Clients choose a model, never a destination server.
+
+| Endpoint | Access | Purpose |
+| --- | --- | --- |
+| `GET /v1/models` | Gateway bearer key | List available chat models |
+| `POST /v1/chat/completions` | Gateway bearer key | Run inference on the requested model |
+| `GET /healthz` | Internal only | Check that the gateway is running |
+
+Deny all other operations by default. Keep the gateway stateless. Emit no logs, metrics, or telemetry and retain no inference data.
+
+## Direction and non-goals
+
+Specialize in oMLX. Start with the subset of OpenAI model discovery and Chat Completions that oMLX supports. Use real coding-agent workflows to judge compatibility. Expand the public API only when a concrete client need justifies it.
+
+The initial scope excludes other providers and protocols, full OpenAI API coverage, automatic model selection, model management, dashboards, administration APIs, per-key accounting, quotas, and permission tiers.
