@@ -16,6 +16,12 @@ Authenticate clients on both public routes. Use the configured upstream's creden
 
 Keep `openai-protocol` out of the runtime unless a specific validation requirement calls for deeper protocol parsing.
 
+### Local gateway scope
+
+Version 0.1.0 binds to loopback with one independent gateway key and two configured oMLX origins. Discover both catalogs concurrently at startup with a 15-second timeout per server. Require both before serving, since a missing catalog could hide a duplicate ID. The catalog stays fixed until restart. Limit each catalog and each chat request to 4 MiB. Use a 10-second connection timeout and a 120-second upstream read timeout, without redirects, retries or failover.
+
+Write one stdout line per request, including rejections, when headers are ready. Limit it to the method, matched route or `unmatched`, status and milliseconds to headers. For routed chats only, add the escaped catalog ID and `omlx1` or `omlx2`. Never include raw URLs, queries, headers, credentials, addresses, payloads or raw errors. Do not collect metrics or telemetry.
+
 ## Packaging and distribution
 
 Build a single native executable for each target. Distribute the gateway as a multi-platform Docker image at `ghcr.io/st3fan/omlx-gateway` in GitHub Container Registry (GHCR). Support both `linux/amd64` and `linux/arm64` so Docker can select the native build on Intel, AMD, and Apple Silicon hosts.
@@ -26,20 +32,20 @@ Run the gateway with Docker Compose. The default deployment runs the gateway con
 
 ## Testing strategy
 
-The default suite must run offline, even when live credentials are present. Live tests require an explicit request. The commands below describe the planned Rust suite; this repository does not yet contain a Cargo project or test targets.
+The default suite must run offline, even when live credentials are present. Live tests require an explicit request. Docker distribution, deployment, per-client key revocation and `/healthz` checks apply to later versions.
 
 ### Local development and CI
 
 Run `cargo fmt --check`, `cargo clippy`, and `cargo test` on each change. After fetching dependencies, run these checks without external services, models, or credentials. Use synthetic data to test the [gateway contract](OBJECTIVE.md) at two levels:
 
-- Unit tests cover configuration, key validation and revocation, and catalog merging. Preserve chat model IDs and aliases, exclude non-chat models, and reject unknown or ambiguous IDs. Check that a duplicate disappears from the catalog without affecting unrelated models.
+- Check configuration, key validation and catalog merging. Preserve chat model IDs and aliases, exclude non-chat models, and reject unknown or ambiguous IDs. Check that a duplicate disappears from the catalog without affecting unrelated models.
 - Integration tests run the gateway against two local mock oMLX servers with distinct catalogs and responses. Verify that `GET /v1/models` combines their catalogs and `POST /v1/chat/completions` reaches only the selected server. For rejected requests, assert that neither server receives a chat request.
 
 Use `async-openai` as a test-only client to check standard OpenAI compatibility. Also send raw JSON fixtures with oMLX extensions and compare the bytes received by the mock with those sent by the client. This catches changes an SDK might hide.
 
 Use the mock servers to exercise cases that are hard to reproduce safely on live hardware:
 
-- Check both public routes with valid, missing, invalid, and revoked bearer keys. Revoking one key must leave another working. Keep client keys separate from upstream credentials. Verify that errors reveal neither credentials nor upstream addresses.
+- Check both public routes with valid, missing, invalid and duplicate bearer headers. Keep client keys separate from upstream credentials. Verify that errors and stdout reveal neither credentials nor upstream addresses. When multiple keys are supported, verify that revoking one leaves another working.
 - Check internal `GET /healthz` and deny unlisted routes and methods. Test timeouts, unavailable servers, malformed upstream responses, and client disconnects without disrupting a real server.
 - Cover ordinary JSON replies, streamed responses, and tool calls with tool results. Have the mock send one event and hold the stream open. Require the client to receive that event within a timeout before letting the mock finish. This catches buffering that a final-response comparison would miss.
 
@@ -60,11 +66,11 @@ Mark live tests `#[ignore]` in `tests/live.rs`. For an explicitly requested run 
 cargo test --test live -- --ignored --test-threads=1
 ```
 
-Check all four variables before sending requests. If any are missing or empty, fail the requested run with the missing names only. Use short synthetic prompts, small output limits, and bounded timeouts. Run one request at a time. Never change server settings or use administrative or model-management endpoints.
+Check all four variables before sending requests. If any are missing or empty, fail the requested run with the missing names only. The live test creates a temporary client key and a loopback listener. Use short synthetic prompts, small output limits, and bounded timeouts. Run inference requests one at a time. Never change server settings or use administrative or model-management endpoints.
 
 ### Live compatibility and latency checks
 
 1. List models directly on each server. The gateway catalog must contain only chat-capable IDs advertised by exactly one server, including aliases. Select a model from each server by discovery. If a server has no eligible model, report which checks could not run.
 2. Send equivalent requests directly and through the gateway for each model. Compare response structure, model identity, incremental delivery, and stream completion rather than exact generated text. Exercise a tool-call round trip on a supporting model.
 3. Check OpenCode and Pi with the same gateway base URL and separate client keys. Switch between models on different servers without changing the URL. Configure model entries explicitly if the client requires them.
-4. For performance checks, compare repeated direct and proxied requests from the same client with the same model, prompt, and output limit. Warm the model and connections first. Measure time to first token, gaps between streamed chunks, and total duration at the client. Check the deployed path through Caddy or a Cloudflare Tunnel separately for buffering and confirm that `/healthz` stays private. Keep measurements outside the gateway; it emits no logs or metrics.
+4. For performance checks, compare repeated direct and proxied requests from the same client with the same model, prompt, and output limit. Warm the model and connections first. Measure time to first token, gaps between streamed chunks, and total duration at the client. Check the deployed path through Caddy or a Cloudflare Tunnel separately for buffering and confirm that `/healthz` stays private. The stdout timing ends at response headers and cannot measure token delivery.

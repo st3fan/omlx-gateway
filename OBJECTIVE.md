@@ -21,7 +21,9 @@ Treat every request as untrusted, even behind Caddy or a Cloudflare Tunnel. Auth
 | `POST /v1/chat/completions` | Gateway bearer key | Run inference on the requested model |
 | `GET /healthz` | Internal only | Check that the gateway is running |
 
-Deny all other operations by default. Keep the gateway stateless. Emit no logs, metrics, or telemetry and retain no inference data.
+Deny all other operations by default. Keep the gateway stateless. Retain no inference data and emit no metrics or telemetry. For local debugging, allow one stdout summary per request: method, matched route or `unmatched`, status and time to response headers. Only routed chats may also include the escaped catalog model ID and a fixed backend label. Never log raw URLs, queries, headers, credentials, addresses, payloads or raw errors.
+
+Version 0.1.0 is a loopback-only step toward this objective. It supports one client key and the two `/v1` routes. Separate client keys, internal health checks and public access remain future work.
 
 ## Direction and non-goals
 
