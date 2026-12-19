@@ -75,7 +75,9 @@ cargo run --release --locked
 
 ## Running in Docker
 
-The `develop` image supports Linux AMD64 and ARM64. Version `0.1.0` lacks prefix support. On Docker Desktop, use `host.docker.internal` instead of `127.0.0.1` for oMLX on the host Mac:
+The examples pin `:0.2.0` for Linux AMD64 and ARM64. Use `:develop` to try the latest build from `main`.
+
+On Docker Desktop, use `host.docker.internal` instead of `127.0.0.1` for oMLX on the host Mac:
 
 ```sh
 export OMLX1_ENDPOINT=http://host.docker.internal:8000
@@ -88,7 +90,7 @@ docker run --rm --read-only --cap-drop=ALL -p 127.0.0.1:8080:8080 \
   -e GATEWAY_API_KEY \
   -e OMLX1_ENDPOINT -e OMLX1_API_KEY -e OMLX1_PREFIX \
   -e OMLX2_ENDPOINT -e OMLX2_API_KEY -e OMLX2_PREFIX \
-  ghcr.io/st3fan/omlx-gateway:develop
+  ghcr.io/st3fan/omlx-gateway:0.2.0
 ```
 
 ## Running from Docker Compose
@@ -98,7 +100,7 @@ Use the same exports as [Docker](#running-in-docker). Save this as `compose.yaml
 ```yaml
 services:
   gateway:
-    image: ghcr.io/st3fan/omlx-gateway:develop
+    image: ghcr.io/st3fan/omlx-gateway:0.2.0
     read_only: true
     cap_drop: [ALL]
     ports:
