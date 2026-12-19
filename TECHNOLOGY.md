@@ -4,6 +4,18 @@
 
 Use stable Rust and Cargo. Serve HTTP requests with Axum on Tokio and use reqwest for the upstream connection to oMLX. Keep the gateway stateless initially so operators do not need to provision a database.
 
+### Hybrid OpenAI protocol handling
+
+Use Serde and `serde_json` to parse the fields the gateway needs for discovery, routing, and validation. Both clients and oMLX already speak the same protocol. Rebuilding a complete request from SDK types can discard oMLX extensions such as `chat_template_kwargs` or add defaults the client never sent.
+
+Authenticate clients on both public routes. Use the configured upstream's credentials for outbound requests. Never forward the client's bearer key or expose upstream addresses and credentials in errors or response headers.
+
+- For `GET /v1/models`, use small oMLX-aware types to filter and merge the catalogs. Preserve advertised IDs, aliases, and metadata such as `model_type` and `max_model_len`. List only chat-capable IDs that identify a single upstream.
+- For `POST /v1/chat/completions`, enforce a body size limit and validate the JSON. Require exactly one top-level `model` field and reject unknown or ambiguous IDs. Forward the accepted request body byte for byte to the selected upstream.
+- Relay successful chat responses unchanged. Forward server-sent events as bytes as they arrive, without buffering the full response or reconstructing tool calls.
+
+Keep `openai-protocol` out of the runtime unless a specific validation requirement calls for deeper protocol parsing.
+
 ## Packaging and distribution
 
 Build a single native executable for each target. Distribute the gateway as a multi-platform Docker image at `ghcr.io/st3fan/omlx-gateway` in GitHub Container Registry (GHCR). Support both `linux/amd64` and `linux/arm64` so Docker can select the native build on Intel, AMD, and Apple Silicon hosts.
@@ -22,6 +34,8 @@ Run `cargo fmt --check`, `cargo clippy`, and `cargo test` on each change. After 
 
 - Unit tests cover configuration, key validation and revocation, and catalog merging. Preserve chat model IDs and aliases, exclude non-chat models, and reject unknown or ambiguous IDs. Check that a duplicate disappears from the catalog without affecting unrelated models.
 - Integration tests run the gateway against two local mock oMLX servers with distinct catalogs and responses. Verify that `GET /v1/models` combines their catalogs and `POST /v1/chat/completions` reaches only the selected server. For rejected requests, assert that neither server receives a chat request.
+
+Use `async-openai` as a test-only client to check standard OpenAI compatibility. Also send raw JSON fixtures with oMLX extensions and compare the bytes received by the mock with those sent by the client. This catches changes an SDK might hide.
 
 Use the mock servers to exercise cases that are hard to reproduce safely on live hardware:
 
