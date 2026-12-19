@@ -19,6 +19,7 @@ use axum::{
     routing::{get, post},
 };
 use catalog::Backend;
+use futures_util::future::try_join_all;
 use reqwest::Client;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
@@ -27,26 +28,33 @@ use subtle::ConstantTimeEq;
 struct Gateway {
     key: String,
     client: Client,
-    backends: [Backend; 2],
+    backends: Vec<Backend>,
     models: Bytes,
     routes: HashMap<String, usize>,
 }
 
-pub async fn gateway(key: &str, upstreams: [(String, String); 2]) -> Result<Router, &'static str> {
+pub async fn gateway(
+    key: &str,
+    upstreams: impl IntoIterator<Item = (String, String)>,
+) -> Result<Router, String> {
     let valid_key = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic() && b != b',');
     if !valid_key(key) {
-        return Err("missing or invalid GATEWAY_API_KEY");
+        return Err("missing or invalid GATEWAY_API_KEY".into());
     }
-    for (_, upstream_key) in &upstreams {
-        if !valid_key(upstream_key) || key == upstream_key {
-            return Err("set valid oMLX keys distinct from GATEWAY_API_KEY");
+    let mut backends = Vec::new();
+    for (number, (endpoint, upstream_key)) in (1..).zip(upstreams) {
+        if !valid_key(&upstream_key) || key == upstream_key {
+            return Err(format!(
+                "set a valid OMLX{number}_API_KEY distinct from GATEWAY_API_KEY"
+            ));
         }
+        let backend = Backend::new(&endpoint, upstream_key)
+            .map_err(|error| format!("OMLX{number}_ENDPOINT: {error}"))?;
+        backends.push(backend);
     }
-    let [first, second] = upstreams;
-    let backends = [
-        Backend::new("omlx1", first)?,
-        Backend::new("omlx2", second)?,
-    ];
+    if backends.is_empty() {
+        return Err("set OMLX1_ENDPOINT and OMLX1_API_KEY".into());
+    }
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -55,8 +63,15 @@ pub async fn gateway(key: &str, upstreams: [(String, String); 2]) -> Result<Rout
         .read_timeout(Duration::from_secs(120))
         .build()
         .map_err(|_| "cannot initialize HTTP client")?;
-    let (a, b) = tokio::try_join!(backends[0].discover(&client), backends[1].discover(&client))?;
-    let (models, routes) = catalog::merge([a, b]);
+    // Keep catalog indices aligned with the backends even when discovery finishes out of order.
+    let catalogs = try_join_all((1..).zip(&backends).map(async |(number, backend)| {
+        backend
+            .discover(&client)
+            .await
+            .map_err(|error| format!("omlx{number}: {error}"))
+    }))
+    .await?;
+    let (models, routes) = catalog::merge(catalogs);
     let state = Arc::new(Gateway {
         key: key.into(),
         client,
@@ -142,7 +157,7 @@ async fn chat(
     let mut response = relay(upstream);
     response.extensions_mut().insert(Routed {
         model: request.model,
-        backend: backend.label,
+        backend: index + 1,
     });
     response
 }
@@ -204,7 +219,7 @@ fn error(status: StatusCode, message: &str) -> Response {
 #[derive(Clone)]
 struct Routed {
     model: String,
-    backend: &'static str,
+    backend: usize,
 }
 
 async fn log_request(req: Request, next: Next) -> Response {
@@ -224,7 +239,7 @@ async fn log_request(req: Request, next: Next) -> Response {
     let details = response
         .extensions()
         .get::<Routed>()
-        .map(|r| format!(" model={:?} backend={}", r.model, r.backend))
+        .map(|r| format!(" model={:?} backend=omlx{}", r.model, r.backend))
         .unwrap_or_default();
     println!("{method} {path} status={status} headers_ms={elapsed}{details}");
     response

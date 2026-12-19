@@ -14,7 +14,7 @@ use common::serve;
 use omlx_gateway::gateway;
 use reqwest::Client;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Barrier, Notify, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 const KEY: &str = "client-secret";
@@ -475,6 +475,131 @@ async fn rejects_before_forwarding() {
 }
 
 #[tokio::test]
+async fn routes_by_server_number_not_discovery_order() {
+    for count in [1, 3] {
+        let ready = Arc::new(Barrier::new(count));
+        let mut servers = Vec::new();
+        for n in 1..=count {
+            let ready = ready.clone();
+            let list = get(move |headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], format!("Bearer key-{n}"));
+                // All lookups must be in flight before the last server can reply first.
+                ready.wait().await;
+                if n != count {
+                    tokio::task::yield_now().await;
+                }
+                let mut models = vec![model(&format!("model-{n}"), "llm")];
+                if n == 1 || n == 3 {
+                    models.push(model("overlap", "vlm"));
+                }
+                Json(json!({"object":"list", "data":models}))
+            });
+            let chat = post(move |headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], format!("Bearer key-{n}"));
+                Json(json!({"server":n}))
+            });
+            let app = Router::new()
+                .route("/v1/models", list)
+                .route("/v1/chat/completions", chat);
+            servers.push((serve(app).await, format!("key-{n}")));
+        }
+        let app = tokio::time::timeout(Duration::from_secs(5), gateway(KEY, servers))
+            .await
+            .expect("discovery did not run concurrently")
+            .unwrap();
+        let base = serve(app).await;
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let listing: Value = client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(KEY)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let expected = if count == 1 {
+            vec!["model-1", "overlap"]
+        } else {
+            vec!["model-1", "model-2", "model-3"]
+        };
+        let ids: Vec<_> = listing["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+        let chat = |id: &str| {
+            client
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth(KEY)
+                .json(&json!({"model":id}))
+        };
+        let reply = chat(&format!("model-{count}"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(reply["server"], count);
+        if count == 3 {
+            assert_eq!(chat("overlap").send().await.unwrap().status(), 404);
+        }
+    }
+}
+
+#[test]
+fn binary_rejects_invalid_backend_configuration_before_discovery() {
+    let endpoint = "http://127.0.0.1:0";
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_omlx-gateway"));
+    cmd.env_clear().env("GATEWAY_API_KEY", KEY);
+    let rejects = |cmd: &mut Command, expected: &str| {
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(expected), "{error}");
+        for private in [KEY, FIRST, SECOND, "third-secret", "http://", "private"] {
+            assert!(!error.contains(private));
+        }
+    };
+    rejects(&mut cmd, "OMLX1_ENDPOINT");
+    for name in [
+        "OMLX0_API_KEY",
+        "OMLX01_ENDPOINT",
+        "OMLX999999999999999999999_API_KEY",
+    ] {
+        cmd.env(name, "private");
+        rejects(&mut cmd, name);
+        cmd.env_remove(name);
+    }
+    cmd.env("OMLX1_API_KEY", FIRST);
+    rejects(&mut cmd, "OMLX1_ENDPOINT");
+    cmd.env("OMLX1_ENDPOINT", endpoint)
+        .env("OMLX3_API_KEY", "third-secret")
+        .env("OMLX3_ENDPOINT", endpoint);
+    rejects(&mut cmd, "OMLX2_ENDPOINT");
+    cmd.env("OMLX2_ENDPOINT", endpoint);
+    rejects(&mut cmd, "OMLX2_API_KEY");
+    cmd.env("OMLX2_API_KEY", SECOND);
+    for key in ["", "private key", KEY] {
+        cmd.env("OMLX3_API_KEY", key);
+        rejects(&mut cmd, "OMLX3_API_KEY");
+    }
+    cmd.env("OMLX3_API_KEY", "third-secret");
+    for invalid in ["", "http://private.invalid/v1"] {
+        cmd.env("OMLX3_ENDPOINT", invalid);
+        rejects(&mut cmd, "OMLX3_ENDPOINT");
+    }
+}
+
+#[tokio::test]
 async fn fails_closed_at_startup() {
     let ok = serve(Router::new().route(
         "/v1/models",
@@ -493,8 +618,9 @@ async fn fails_closed_at_startup() {
     ] {
         let result = gateway(KEY, [(invalid.into(), FIRST.into()), upstreams[1].clone()]).await;
         assert!(matches!(
-            result,
-            Err("invalid oMLX endpoint" | "expected an oMLX HTTP(S) origin")
+            result.unwrap_err().as_str(),
+            "OMLX1_ENDPOINT: invalid oMLX endpoint"
+                | "OMLX1_ENDPOINT: expected an oMLX HTTP(S) origin"
         ));
     }
     for response in [
@@ -504,10 +630,18 @@ async fn fails_closed_at_startup() {
     ] {
         let bad =
             serve(Router::new().route("/v1/models", get(move || async move { response }))).await;
-        let result = gateway(KEY, [upstreams[0].clone(), (bad, SECOND.into())]).await;
+        let result = gateway(
+            KEY,
+            [
+                upstreams[0].clone(),
+                upstreams[1].clone(),
+                (bad, "third-secret".into()),
+            ],
+        )
+        .await;
         assert!(matches!(
-            result,
-            Err("invalid oMLX catalog" | "oMLX discovery failed")
+            result.unwrap_err().as_str(),
+            "omlx3: invalid oMLX catalog" | "omlx3: oMLX discovery failed"
         ));
     }
 }

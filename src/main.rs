@@ -1,8 +1,51 @@
-use std::{env, net::SocketAddr};
+use std::{collections::BTreeMap, env, ffi::OsString, net::SocketAddr};
 use tokio::net::TcpListener;
 
+fn upstreams(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut servers = BTreeMap::<usize, (String, String)>::new();
+    for (name, value) in vars {
+        let Some((number, field @ ("ENDPOINT" | "API_KEY"))) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("OMLX"))
+            .and_then(|s| s.split_once('_'))
+        else {
+            continue;
+        };
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if number.starts_with('0') {
+            return Err(format!(
+                "invalid OMLX{number}_{field}: number servers from 1 without leading zeros"
+            ));
+        }
+        let index = number
+            .parse::<usize>()
+            .map_err(|_| format!("invalid OMLX{number}_{field}: server number too large"))?;
+        let (endpoint, key) = servers.entry(index).or_default();
+        let value = value
+            .into_string()
+            .map_err(|_| format!("invalid OMLX{index}_{field}"))?;
+        if field == "ENDPOINT" {
+            *endpoint = value;
+        } else {
+            *key = value;
+        }
+    }
+    for (expected, &index) in (1..).zip(servers.keys()) {
+        if index != expected {
+            return Err(format!(
+                "missing OMLX{expected}_ENDPOINT and OMLX{expected}_API_KEY"
+            ));
+        }
+    }
+    Ok(servers.into_values().collect())
+}
+
 #[tokio::main]
-async fn main() -> Result<(), &'static str> {
+async fn main() -> Result<(), String> {
     let bind = match env::var("GATEWAY_BIND_ADDR") {
         Err(env::VarError::NotPresent) => SocketAddr::from(([127, 0, 0, 1], 8080)),
         value => value
@@ -12,16 +55,7 @@ async fn main() -> Result<(), &'static str> {
     };
     let app = omlx_gateway::gateway(
         &env::var("GATEWAY_API_KEY").unwrap_or_default(),
-        [
-            (
-                env::var("OMLX1_ENDPOINT").unwrap_or_default(),
-                env::var("OMLX1_API_KEY").unwrap_or_default(),
-            ),
-            (
-                env::var("OMLX2_ENDPOINT").unwrap_or_default(),
-                env::var("OMLX2_API_KEY").unwrap_or_default(),
-            ),
-        ],
+        upstreams(env::vars_os())?,
     )
     .await?;
     let listener = TcpListener::bind(bind)
@@ -29,5 +63,24 @@ async fn main() -> Result<(), &'static str> {
         .map_err(|_| "cannot listen on gateway address")?;
     axum::serve(listener, app)
         .await
-        .map_err(|_| "gateway stopped unexpectedly")
+        .map_err(|_| "gateway stopped unexpectedly".into())
+}
+
+#[test]
+fn pairs_servers_in_numeric_order() {
+    let vars = (1..=10).rev().flat_map(|n| {
+        [
+            (format!("OMLX{n}_API_KEY").into(), format!("key-{n}").into()),
+            (
+                format!("OMLX{n}_ENDPOINT").into(),
+                format!("https://server-{n}").into(),
+            ),
+        ]
+    });
+    let servers = upstreams(vars).unwrap();
+    assert_eq!(servers.len(), 10);
+    for (n, (endpoint, key)) in (1..).zip(servers) {
+        assert_eq!(endpoint, format!("https://server-{n}"));
+        assert_eq!(key, format!("key-{n}"));
+    }
 }

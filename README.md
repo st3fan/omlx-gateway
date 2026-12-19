@@ -2,23 +2,27 @@
 
 [![CI](https://github.com/st3fan/omlx-gateway/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/st3fan/omlx-gateway/actions/workflows/ci.yml)
 
-Use one OpenAI-compatible base URL for two oMLX servers. Change only `model` to switch servers. Version 0.1.0 is for local testing. **Do not expose it publicly.**
+Use one OpenAI-compatible base URL for one or more oMLX servers. Change only `model` to switch servers. The gateway is for local testing. **Do not expose it publicly.**
 
 ## Run locally
 
-Set these five environment variables privately before starting the gateway:
+Set `GATEWAY_API_KEY` and one pair of environment variables per server. Replace `N` with consecutive numbers starting at 1. No configuration file or server count is needed.
 
 | Variable | Value |
 | --- | --- |
-| `OMLX1_ENDPOINT`, `OMLX2_ENDPOINT` | Server origins including scheme and optional port, without `/v1`. Use HTTPS for remote servers. |
-| `OMLX1_API_KEY`, `OMLX2_API_KEY` | Each server's own inference key |
+| `OMLX<N>_ENDPOINT` | Server origin including scheme and optional port, without `/v1`. Use HTTPS for remote servers. |
+| `OMLX<N>_API_KEY` | That server's inference key |
 | `GATEWAY_API_KEY` | A strong, independent bearer key for the client. Do not reuse an upstream key. |
 
-The gateway fetches both catalogs before listening. If either lookup fails, startup stops. Restart after changing models, aliases or keys.
+Start with `OMLX1_ENDPOINT` and `OMLX1_API_KEY`. Existing two-server setups work unchanged. To add a third server, set `OMLX3_ENDPOINT` and `OMLX3_API_KEY` and restart. If you remove a server, renumber the remaining pairs to close any gap.
+
+The gateway rejects gaps, incomplete pairs and empty values before contacting any server. It fetches all catalogs concurrently and starts listening only if every lookup succeeds. Restart after changing servers, models, aliases or keys.
 
 ### Docker
 
-Use the development image from `main` on Linux AMD64 or ARM64. Both upstream URLs must work from inside the container. On Docker Desktop, use `host.docker.internal` for a server on the host instead of `127.0.0.1`.
+Use the development image from `main` on Linux AMD64 or ARM64. The `0.1.0` release requires exactly two servers. Each upstream URL must work from inside the container. On Docker Desktop, use `host.docker.internal` for a server on the host instead of `127.0.0.1`.
+
+This example passes two pairs. For one server, omit the `OMLX2` line. For a third, add `-e OMLX3_ENDPOINT -e OMLX3_API_KEY` before the image name.
 
 ```sh
 docker run --rm --read-only --cap-drop=ALL -p 127.0.0.1:8080:8080 \
@@ -36,7 +40,7 @@ Install stable Rust and Cargo, then run `cargo run --release`. The native execut
 
 ## CI and image tags
 
-Every pull request builds and tests the gateway and Docker image on both architectures against two local mock oMLX servers. CI uses synthetic responses and never needs live server credentials.
+Every pull request builds and tests the gateway and Docker image on both architectures against local mock oMLX servers. CI uses synthetic responses and never needs live server credentials.
 
 | Event | Tags published to `ghcr.io/st3fan/omlx-gateway` after checks pass |
 | --- | --- |
@@ -48,7 +52,7 @@ Drafts, prereleases and Git tag pushes alone do not publish images.
 
 ## Switch models
 
-Point an OpenAI Chat Completions client at `http://127.0.0.1:8080/v1` with the gateway key. Or use `curl` and `jq` in another shell with only `GATEWAY_API_KEY` set. Pick one ID from each server in the list and replace the two example IDs below.
+Point an OpenAI Chat Completions client at `http://127.0.0.1:8080/v1` with the gateway key. Or use `curl` and `jq` in another shell with only `GATEWAY_API_KEY` set. Replace the example IDs below with one or more IDs from the list.
 
 ```sh
 base=http://127.0.0.1:8080/v1
@@ -65,13 +69,13 @@ Only `GET /v1/models` and `POST /v1/chat/completions` are available. The catalog
 
 Chat requests must be JSON objects up to 4 MiB with exactly one top-level `model` field. The gateway forwards the original bytes, including tool calls and oMLX extensions. Set `stream` to `true` for server-sent events.
 
-Stdout shows the method, route, status, and milliseconds to response headers. Routed chats also show the model ID and `omlx1` or `omlx2`. This timing excludes the rest of the stream. Treat model names as visible to anyone who can read stdout.
+Stdout shows the method, route, status, and milliseconds to response headers. Routed chats also show the model ID and the numbered backend label, such as `omlx3`. This timing excludes the rest of the stream. Treat model names as visible to anyone who can read stdout.
 
 Run `cargo test` for the offline suite. The [testing strategy](TECHNOLOGY.md#testing-strategy) describes the separate opt-in live checks.
 
 ## Configuring OpenCode
 
-Add this provider to `opencode.json`. OpenCode discovers the models from both servers through `GET /v1/models` and lists them under **Local LLM**.
+Add this provider to `opencode.json`. OpenCode discovers the models from all configured servers through `GET /v1/models` and lists them under **Local LLM**.
 
 ```json
 {
@@ -92,7 +96,7 @@ Add this provider to `opencode.json`. OpenCode discovers the models from both se
 }
 ```
 
-Set these variables in the shell where you start OpenCode. Replace the example URL with your gateway's base URL, including `/v1` (`http://127.0.0.1:8080/v1` for local testing). Set `OMLX_GATEWAY_API_KEY` to the gateway's `GATEWAY_API_KEY`. Keep both upstream keys on the gateway.
+Set these variables in the shell where you start OpenCode. Replace the example URL with your gateway's base URL, including `/v1` (`http://127.0.0.1:8080/v1` for local testing). Set `OMLX_GATEWAY_API_KEY` to the gateway's `GATEWAY_API_KEY`. Keep all upstream keys on the gateway.
 
 ```sh
 export OMLX_GATEWAY_BASE_URL=https://your.gateway.her/v1
