@@ -6,17 +6,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub struct Backend {
-    pub label: &'static str,
     pub key: String,
     pub chat_url: Url,
 }
 
 impl Backend {
-    pub fn new(
-        label: &'static str,
-        (endpoint, key): (String, String),
-    ) -> Result<Self, &'static str> {
-        let mut url = Url::parse(&endpoint).map_err(|_| "invalid oMLX endpoint")?;
+    pub fn new(endpoint: &str, key: String) -> Result<Self, &'static str> {
+        let mut url = Url::parse(endpoint).map_err(|_| "invalid oMLX endpoint")?;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
             || url.password().is_some()
@@ -27,11 +23,7 @@ impl Backend {
             return Err("expected an oMLX HTTP(S) origin");
         }
         url.set_path("/v1/chat/completions");
-        Ok(Self {
-            label,
-            key,
-            chat_url: url,
-        })
+        Ok(Self { key, chat_url: url })
     }
 
     pub async fn discover(&self, client: &Client) -> Result<Catalog, &'static str> {
@@ -72,7 +64,7 @@ struct Model {
     metadata: Map<String, Value>,
 }
 
-pub fn merge(catalogs: [Catalog; 2]) -> (Bytes, HashMap<String, usize>) {
+pub fn merge(catalogs: Vec<Catalog>) -> (Bytes, HashMap<String, usize>) {
     // Count all advertisements before filtering: even a non-chat duplicate makes an ID ambiguous.
     let mut counts = HashMap::new();
     for model in catalogs.iter().flat_map(|c| &c.data) {

@@ -18,9 +18,11 @@ Keep `openai-protocol` out of the runtime unless a specific validation requireme
 
 ### Local gateway scope
 
-Version 0.1.0 uses one independent gateway key and two configured oMLX origins. Discover both catalogs concurrently at startup with a 15-second timeout per server. Require both before serving, since a missing catalog could hide a duplicate ID. The catalog stays fixed until restart. Limit each catalog and each chat request to 4 MiB. Use a 10-second connection timeout and a 120-second upstream read timeout, without redirects, retries or failover.
+Use one independent gateway key and one or more oMLX origins. At startup, read `OMLX<N>_ENDPOINT` and `OMLX<N>_API_KEY` pairs from the environment. Require consecutive numbers from 1 without leading zeros. Validate all pairs before sending requests. Report configuration errors by variable name without including values.
 
-Write one stdout line per request, including rejections, when headers are ready. Limit it to the method, matched route or `unmatched`, status and milliseconds to headers. For routed chats only, add the escaped catalog ID and `omlx1` or `omlx2`. Never include raw URLs, queries, headers, credentials, addresses, payloads or raw errors. Do not collect metrics or telemetry.
+Discover all catalogs concurrently with a 15-second timeout per server. Merge in numeric server order regardless of response order. Require every catalog before serving, since a missing catalog could hide a duplicate ID. The catalog stays fixed until restart. Limit each catalog and each chat request to 4 MiB. Use a 10-second connection timeout and a 120-second upstream read timeout, without redirects, retries or failover.
+
+Write one stdout line per request, including rejections, when headers are ready. Limit it to the method, matched route or `unmatched`, status and milliseconds to headers. For routed chats only, add the escaped catalog ID and the numbered backend label (`omlx1`, `omlx2`, etc.). Never include raw URLs, queries, headers, credentials, addresses, payloads or raw errors. Do not collect metrics or telemetry.
 
 ## Packaging and distribution
 
@@ -43,7 +45,7 @@ The default suite must run offline, even when live credentials are present. Live
 Every pull request, push to `main` and published stable release runs `cargo fmt --check`, `cargo fetch --locked`, `cargo clippy --frozen --all-targets -- -D warnings`, `cargo build --frozen` and `cargo test --frozen`. After fetching dependencies, the Rust checks need no external services, models or credentials. Use synthetic data to test the [gateway contract](OBJECTIVE.md) at two levels:
 
 - Check configuration, key validation and catalog merging. Preserve chat model IDs and aliases, exclude non-chat models, and reject unknown or ambiguous IDs. Check that a duplicate disappears from the catalog without affecting unrelated models.
-- Integration tests run the gateway against two local mock oMLX servers with distinct catalogs and responses. Verify that `GET /v1/models` combines their catalogs and `POST /v1/chat/completions` reaches only the selected server. For rejected requests, assert that neither server receives a chat request.
+- Run integration tests with one, two and three local mock oMLX servers. Verify that `GET /v1/models` preserves numeric order when servers reply out of order and `POST /v1/chat/completions` reaches only the selected server. For rejected requests, assert that no server receives a chat request.
 
 Use `async-openai` as a test-only client to check standard OpenAI compatibility. Also send raw JSON fixtures with oMLX extensions and compare the bytes received by the mock with those sent by the client. This catches changes an SDK might hide.
 
