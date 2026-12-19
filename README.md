@@ -12,23 +12,37 @@ Set `GATEWAY_API_KEY` and one pair of environment variables per server. Replace 
 | --- | --- |
 | `OMLX<N>_ENDPOINT` | Server origin including scheme and optional port, without `/v1`. Use HTTPS for remote servers. |
 | `OMLX<N>_API_KEY` | That server's inference key |
+| `OMLX<N>_PREFIX` | Optional public label for this server's models, such as `MacBookPro`. Omit it to keep the original IDs. |
 | `GATEWAY_API_KEY` | A strong, independent bearer key for the client. Do not reuse an upstream key. |
 
 Start with `OMLX1_ENDPOINT` and `OMLX1_API_KEY`. Existing two-server setups work unchanged. To add a third server, set `OMLX3_ENDPOINT` and `OMLX3_API_KEY` and restart. If you remove a server, renumber the remaining pairs to close any gap.
 
-The gateway rejects gaps, incomplete pairs and empty values before contacting any server. It fetches all catalogs concurrently and starts listening only if every lookup succeeds. Restart after changing servers, models, aliases or keys.
+The gateway rejects gaps, incomplete pairs and empty values before contacting any server. It fetches all catalogs concurrently and starts listening only if every lookup succeeds. Restart after changing servers, models, aliases, prefixes or keys.
+
+### Distinguish models by server
+
+If two servers offer `Qwen3-8B`, give each a prefix to select them separately:
+
+```sh
+export OMLX1_PREFIX=MacBookPro
+export OMLX2_PREFIX=Studio
+```
+
+Clients now choose `MacBookPro/Qwen3-8B` or `Studio/Qwen3-8B`. Leave `OMLX2_PREFIX` unset to keep `Qwen3-8B` on the second server. The gateway adds the slash and keeps the entire original ID or alias, including any slashes it contains. Update saved model selections when you change a prefix.
+
+Prefixes are case-sensitive. Use one or more ASCII letters, digits, hyphens, underscores or dots. Choose public labels: clients and anyone reading stdout can see them.
 
 ### Docker
 
-Use the development image from `main` on Linux AMD64 or ARM64. The `0.1.0` release requires exactly two servers. Each upstream URL must work from inside the container. On Docker Desktop, use `host.docker.internal` for a server on the host instead of `127.0.0.1`.
+Use the development image from `main` on Linux AMD64 or ARM64. The `0.1.0` release requires exactly two servers and does not support prefixes. Each upstream URL must work from inside the container. On Docker Desktop, use `host.docker.internal` for a server on the host instead of `127.0.0.1`.
 
 This example passes two pairs. For one server, omit the `OMLX2` line. For a third, add `-e OMLX3_ENDPOINT -e OMLX3_API_KEY` before the image name.
 
 ```sh
 docker run --rm --read-only --cap-drop=ALL -p 127.0.0.1:8080:8080 \
   -e GATEWAY_API_KEY \
-  -e OMLX1_ENDPOINT -e OMLX1_API_KEY \
-  -e OMLX2_ENDPOINT -e OMLX2_API_KEY \
+  -e OMLX1_ENDPOINT -e OMLX1_API_KEY -e OMLX1_PREFIX \
+  -e OMLX2_ENDPOINT -e OMLX2_API_KEY -e OMLX2_PREFIX \
   ghcr.io/st3fan/omlx-gateway:develop
 ```
 
@@ -65,9 +79,11 @@ for model in small-model-id big-model-id; do
 done
 ```
 
-Only `GET /v1/models` and `POST /v1/chat/completions` are available. The catalog keeps the exact `llm` and `vlm` IDs and aliases that oMLX advertises. Duplicate IDs are unavailable until you make them unique and restart. The gateway never tries another server on failure.
+Only `GET /v1/models` and `POST /v1/chat/completions` are available. Use the exact `llm` or `vlm` ID from the gateway catalog. If two IDs still match after applying prefixes, the gateway omits them and rejects requests for that ID. It never tries another server on failure.
 
-Chat requests must be JSON objects up to 4 MiB with exactly one top-level `model` field. The gateway forwards the original bytes, including tool calls and oMLX extensions. Set `stream` to `true` for server-sent events.
+Chat requests must be JSON objects up to 4 MiB with exactly one top-level `model` field. Set `stream` to `true` for server-sent events. Without a prefix, the gateway forwards request and response bodies unchanged.
+
+With a prefix, the gateway sends the original ID to oMLX and restores the selected ID in the reply and each streamed event that includes `model`. Only the top-level `model` value changes. Tool calls, message content and oMLX extensions stay intact. The gateway limits each upstream JSON reply or individual stream event to 4 MiB on these routes.
 
 Stdout shows the method, route, status, and milliseconds to response headers. Routed chats also show the model ID and the numbered backend label, such as `omlx3`. This timing excludes the rest of the stream. Treat model names as visible to anyone who can read stdout.
 
@@ -75,7 +91,7 @@ Run `cargo test` for the offline suite. The [testing strategy](TECHNOLOGY.md#tes
 
 ## Configuring OpenCode
 
-Add this provider to `opencode.json`. OpenCode discovers the models from all configured servers through `GET /v1/models` and lists them under **Local LLM**.
+Add this provider to `opencode.json`. OpenCode discovers the models from all configured servers through `GET /v1/models`. Open `/models` and search for `Qwen3` to see both `MacBookPro/Qwen3-8B` and `Studio/Qwen3-8B` under **Local LLM** in the example above.
 
 ```json
 {

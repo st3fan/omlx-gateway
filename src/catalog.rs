@@ -1,4 +1,7 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use axum::body::{Body, Bytes, to_bytes};
 use reqwest::{Client, Url};
@@ -8,10 +11,11 @@ use serde_json::{Map, Value};
 pub struct Backend {
     pub key: String,
     pub chat_url: Url,
+    pub prefix: Option<String>,
 }
 
 impl Backend {
-    pub fn new(endpoint: &str, key: String) -> Result<Self, &'static str> {
+    pub fn new(endpoint: &str, key: String, prefix: Option<String>) -> Result<Self, &'static str> {
         let mut url = Url::parse(endpoint).map_err(|_| "invalid oMLX endpoint")?;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
@@ -23,7 +27,11 @@ impl Backend {
             return Err("expected an oMLX HTTP(S) origin");
         }
         url.set_path("/v1/chat/completions");
-        Ok(Self { key, chat_url: url })
+        Ok(Self {
+            key,
+            chat_url: url,
+            prefix,
+        })
     }
 
     pub async fn discover(&self, client: &Client) -> Result<Catalog, &'static str> {
@@ -64,23 +72,31 @@ struct Model {
     metadata: Map<String, Value>,
 }
 
-pub fn merge(catalogs: Vec<Catalog>) -> (Bytes, HashMap<String, usize>) {
-    // Count all advertisements before filtering: even a non-chat duplicate makes an ID ambiguous.
-    let mut counts = HashMap::new();
-    for model in catalogs.iter().flat_map(|c| &c.data) {
-        *counts.entry(model.id.clone()).or_insert(0) += 1;
-    }
+pub struct Route {
+    pub index: usize,
+    pub original: Option<String>,
+}
+
+pub fn merge(catalogs: Vec<Catalog>, backends: &[Backend]) -> (Bytes, HashMap<String, Route>) {
+    let mut seen = HashSet::new();
     let mut routes = HashMap::new();
     let mut data = Vec::new();
     for (index, catalog) in catalogs.into_iter().enumerate() {
-        for model in catalog.data {
-            if counts[&model.id] == 1 && matches!(model.model_type.as_deref(), Some("llm" | "vlm"))
-            {
-                routes.insert(model.id.clone(), index);
+        for mut model in catalog.data {
+            let original = backends[index].prefix.as_ref().map(|prefix| {
+                let public = format!("{prefix}/{}", model.id);
+                std::mem::replace(&mut model.id, public)
+            });
+            // Even a non-chat advertisement makes a matching public ID ambiguous.
+            if !seen.insert(model.id.clone()) {
+                routes.remove(&model.id);
+            } else if matches!(model.model_type.as_deref(), Some("llm" | "vlm")) {
+                routes.insert(model.id.clone(), Route { index, original });
                 data.push(model);
             }
         }
     }
+    data.retain(|model| routes.contains_key(&model.id));
     let catalog = Catalog {
         object: "list".into(),
         data,

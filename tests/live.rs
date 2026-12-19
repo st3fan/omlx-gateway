@@ -121,7 +121,14 @@ async fn two_live_servers() {
         .build()
         .unwrap();
     let key = format!("{:032x}", rand::random::<u128>());
-    let app = omlx_gateway::gateway(&key, servers.clone()).await.unwrap();
+    let upstreams = servers
+        .clone()
+        .map(|(endpoint, key)| omlx_gateway::Upstream {
+            endpoint,
+            key,
+            prefix: None,
+        });
+    let app = omlx_gateway::gateway(&key, upstreams).await.unwrap();
     let gateway = (common::serve(app).await, key);
     let catalogs = [
         models(&client, &servers[0]).await,

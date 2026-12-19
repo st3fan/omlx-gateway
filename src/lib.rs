@@ -1,4 +1,5 @@
 mod catalog;
+mod translate;
 
 use std::{
     collections::HashMap,
@@ -21,34 +22,55 @@ use axum::{
 use catalog::Backend;
 use futures_util::future::try_join_all;
 use reqwest::Client;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 use serde_json::json;
 use subtle::ConstantTimeEq;
+
+#[derive(Default, Clone)]
+pub struct Upstream {
+    pub endpoint: String,
+    pub key: String,
+    pub prefix: Option<String>,
+}
 
 struct Gateway {
     key: String,
     client: Client,
     backends: Vec<Backend>,
     models: Bytes,
-    routes: HashMap<String, usize>,
+    routes: HashMap<String, catalog::Route>,
 }
 
 pub async fn gateway(
     key: &str,
-    upstreams: impl IntoIterator<Item = (String, String)>,
+    upstreams: impl IntoIterator<Item = Upstream>,
 ) -> Result<Router, String> {
     let valid_key = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic() && b != b',');
     if !valid_key(key) {
         return Err("missing or invalid GATEWAY_API_KEY".into());
     }
     let mut backends = Vec::new();
-    for (number, (endpoint, upstream_key)) in (1..).zip(upstreams) {
-        if !valid_key(&upstream_key) || key == upstream_key {
+    for (number, server) in (1..).zip(upstreams) {
+        if let Some(prefix) = &server.prefix {
+            if server.endpoint.is_empty() && server.key.is_empty() {
+                return Err(format!(
+                    "OMLX{number}_PREFIX requires an endpoint and API key"
+                ));
+            }
+            if prefix.is_empty()
+                || !prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            {
+                return Err(format!("invalid OMLX{number}_PREFIX"));
+            }
+        }
+        if !valid_key(&server.key) || key == server.key {
             return Err(format!(
                 "set a valid OMLX{number}_API_KEY distinct from GATEWAY_API_KEY"
             ));
         }
-        let backend = Backend::new(&endpoint, upstream_key)
+        let backend = Backend::new(&server.endpoint, server.key, server.prefix)
             .map_err(|error| format!("OMLX{number}_ENDPOINT: {error}"))?;
         backends.push(backend);
     }
@@ -71,7 +93,7 @@ pub async fn gateway(
             .map_err(|error| format!("omlx{number}: {error}"))
     }))
     .await?;
-    let (models, routes) = catalog::merge(catalogs);
+    let (models, routes) = catalog::merge(catalogs, &backends);
     let state = Arc::new(Gateway {
         key: key.into(),
         client,
@@ -114,12 +136,7 @@ async fn models_list(State(gateway): State<Arc<Gateway>>) -> impl IntoResponse {
     ([(CONTENT_TYPE, "application/json")], gateway.models.clone())
 }
 
-#[derive(Deserialize)]
-struct Chat {
-    model: String,
-}
-
-fn parse_object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+fn parse_object<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Option<T> {
     // Serde rejects repeated struct fields, but also accepts positional arrays by default.
     let text = std::str::from_utf8(bytes).ok()?;
     if !text.trim_start().starts_with('{') {
@@ -136,16 +153,20 @@ async fn chat(
         Ok(bytes) => bytes,
         Err(e) => return error(e.status(), "Cannot read request body"),
     };
-    let Some(request) = parse_object::<Chat>(&body) else {
+    let Some((model, range)) = translate::request_model(&body) else {
         return error(
             StatusCode::BAD_REQUEST,
             "Expected a JSON object with one model ID",
         );
     };
-    let Some(&index) = gateway.routes.get(&request.model) else {
+    let Some(route) = gateway.routes.get(&model) else {
         return error(StatusCode::NOT_FOUND, "Unknown or ambiguous model");
     };
-    let backend = &gateway.backends[index];
+    let backend = &gateway.backends[route.index];
+    let body = match &route.original {
+        Some(original) => translate::replace(&body, range, original),
+        None => body,
+    };
     let upstream = gateway
         .client
         .post(backend.chat_url.clone())
@@ -154,15 +175,18 @@ async fn chat(
         .body(body)
         .send()
         .await;
-    let mut response = relay(upstream);
+    let mut response = relay(upstream, route.original.as_ref().map(|_| model.as_str())).await;
     response.extensions_mut().insert(Routed {
-        model: request.model,
-        backend: index + 1,
+        model,
+        backend: route.index + 1,
     });
     response
 }
 
-fn relay(upstream: Result<reqwest::Response, reqwest::Error>) -> Response {
+async fn relay(
+    upstream: Result<reqwest::Response, reqwest::Error>,
+    public_id: Option<&str>,
+) -> Response {
     let response = match upstream {
         Ok(r) => r,
         Err(e) if e.is_timeout() => {
@@ -176,17 +200,21 @@ fn relay(upstream: Result<reqwest::Response, reqwest::Error>) -> Response {
     if !response.status().is_success() {
         return error(StatusCode::BAD_GATEWAY, "Upstream failed");
     }
+    let status = response.status();
     let content_type = match media_type(response.headers()) {
         Some("application/json") => "application/json",
         Some("text/event-stream") => "text/event-stream",
         _ => return error(StatusCode::BAD_GATEWAY, "Unexpected upstream response"),
     };
-    (
-        response.status(),
-        [(CONTENT_TYPE, content_type)],
-        Body::from_stream(response.bytes_stream()),
-    )
-        .into_response()
+    let body = match public_id {
+        None => Body::from_stream(response.bytes_stream()),
+        Some(id) if content_type == "text/event-stream" => translate::stream(response, id),
+        Some(id) => match translate::completion(response, id).await {
+            Some(body) => body,
+            None => return error(StatusCode::BAD_GATEWAY, "Invalid upstream completion"),
+        },
+    };
+    (status, [(CONTENT_TYPE, content_type)], body).into_response()
 }
 
 fn media_type(headers: &HeaderMap) -> Option<&str> {

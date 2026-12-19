@@ -1,12 +1,11 @@
+use omlx_gateway::Upstream;
 use std::{collections::BTreeMap, env, ffi::OsString, net::SocketAddr};
 use tokio::net::TcpListener;
 
-fn upstreams(
-    vars: impl Iterator<Item = (OsString, OsString)>,
-) -> Result<Vec<(String, String)>, String> {
-    let mut servers = BTreeMap::<usize, (String, String)>::new();
+fn upstreams(vars: impl Iterator<Item = (OsString, OsString)>) -> Result<Vec<Upstream>, String> {
+    let mut servers = BTreeMap::<usize, Upstream>::new();
     for (name, value) in vars {
-        let Some((number, field @ ("ENDPOINT" | "API_KEY"))) = name
+        let Some((number, field @ ("ENDPOINT" | "API_KEY" | "PREFIX"))) = name
             .to_str()
             .and_then(|s| s.strip_prefix("OMLX"))
             .and_then(|s| s.split_once('_'))
@@ -24,14 +23,14 @@ fn upstreams(
         let index = number
             .parse::<usize>()
             .map_err(|_| format!("invalid OMLX{number}_{field}: server number too large"))?;
-        let (endpoint, key) = servers.entry(index).or_default();
+        let server = servers.entry(index).or_default();
         let value = value
             .into_string()
             .map_err(|_| format!("invalid OMLX{index}_{field}"))?;
-        if field == "ENDPOINT" {
-            *endpoint = value;
-        } else {
-            *key = value;
+        match field {
+            "ENDPOINT" => server.endpoint = value,
+            "API_KEY" => server.key = value,
+            _ => server.prefix = Some(value),
         }
     }
     for (expected, &index) in (1..).zip(servers.keys()) {
@@ -79,8 +78,9 @@ fn pairs_servers_in_numeric_order() {
     });
     let servers = upstreams(vars).unwrap();
     assert_eq!(servers.len(), 10);
-    for (n, (endpoint, key)) in (1..).zip(servers) {
-        assert_eq!(endpoint, format!("https://server-{n}"));
-        assert_eq!(key, format!("key-{n}"));
+    for (n, server) in (1..).zip(servers) {
+        assert_eq!(server.endpoint, format!("https://server-{n}"));
+        assert_eq!(server.key, format!("key-{n}"));
+        assert_eq!(server.prefix, None);
     }
 }
