@@ -76,26 +76,30 @@ The test publishes an ephemeral loopback port and removes the container when it 
 
 ### Live test environment
 
-Use the four project environment variables below only for authorized tests against the two real oMLX servers. Each key belongs to its matching upstream. Use a separate test bearer key for requests to the gateway.
+Use these project environment variables only for authorized tests against the two real oMLX servers. Both tests require the endpoints and keys. The prefixed test also requires two distinct, valid prefixes.
 
-| Server | HTTPS endpoint | Upstream API key (secret) |
-| --- | --- | --- |
-| 1 | `OMLX1_ENDPOINT` | `OMLX1_API_KEY` |
-| 2 | `OMLX2_ENDPOINT` | `OMLX2_API_KEY` |
+| Server | HTTPS endpoint | Upstream API key (secret) | Prefix |
+| --- | --- | --- | --- |
+| 1 | `OMLX1_ENDPOINT` | `OMLX1_API_KEY` | `OMLX1_PREFIX` |
+| 2 | `OMLX2_ENDPOINT` | `OMLX2_API_KEY` | `OMLX2_PREFIX` |
 
 Keep endpoint values private and store dedicated, revocable keys in project secrets. Never commit values, print them in failures, or include them in fixtures or CI artifacts. Keep live credentials out of ordinary CI and untrusted pull request jobs.
 
-Mark live tests `#[ignore]` in `tests/live.rs`. For an explicitly requested run on trusted code, use:
+Mark live tests `#[ignore]` in `tests/live.rs`. On trusted code, run only the explicitly authorized test:
 
 ```sh
-cargo test --test live -- --ignored --test-threads=1
+# With prefixes
+cargo test --locked --test live -- --ignored --exact two_live_servers_with_prefixes --test-threads=1
+
+# Without prefixes, even when prefix variables are set
+cargo test --locked --test live -- --ignored --exact two_live_servers --test-threads=1
 ```
 
-Check all four variables before sending requests. If any are missing or empty, fail the requested run with the missing names only. The live test creates a temporary client key and a loopback listener. Use short synthetic prompts, small output limits, and bounded timeouts. Run inference requests one at a time. Never change server settings or use administrative or model-management endpoints.
+Validate the required variables before sending requests. Report invalid or missing names without values. Each test creates a temporary client key and a loopback listener. Use short synthetic prompts, small output limits, and bounded timeouts. Run inference requests one at a time. Never change server settings or use administrative or model-management endpoints.
 
 ### Live compatibility and latency checks
 
-1. List models directly on each server. The gateway catalog must contain only chat-capable IDs advertised by exactly one server, including aliases. Select a model from each server by discovery. If a server has no eligible model, report which checks could not run.
-2. Send equivalent requests directly and through the gateway for each model. Compare response structure, model identity, incremental delivery, and stream completion rather than exact generated text. Exercise a tool-call round trip on a supporting model.
+1. List models directly on each server. Derive public IDs from the full original IDs and aliases, applying the configured prefixes for the prefixed test. Check uniqueness across all advertisements before filtering for chat models. Select a model from each server by discovery. If a server has no eligible model, report which checks could not run.
+2. Send equivalent requests directly and through the gateway for each model. Compare response structure, model identity, incremental delivery, and stream completion rather than exact generated text. Verify that prefixed replies and stream events carrying `model` return the selected public ID even if oMLX resolves an alias. Exercise a tool-call round trip on a supporting model.
 3. Check OpenCode and Pi with the same gateway base URL and separate client keys. Switch between models on different servers without changing the URL. Configure model entries explicitly if the client requires them.
 4. For performance checks, compare repeated direct and proxied requests from the same client with the same model, prompt, and output limit. Warm the model and connections first. Measure time to first token, gaps between streamed chunks, and total duration at the client. Check the deployed path through Caddy or a Cloudflare Tunnel separately for buffering and confirm that `/healthz` stays private. The stdout timing ends at response headers and cannot measure token delivery.
