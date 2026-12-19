@@ -23,6 +23,12 @@ Use one independent gateway key and one or more oMLX origins. At startup, read `
 
 Discover all catalogs concurrently with a 15-second timeout per server. Merge in numeric server order regardless of response order. Require every catalog before serving, since a missing catalog could hide a duplicate ID. The catalog stays fixed until restart. Limit each catalog and each chat request to 4 MiB. Use a 10-second connection timeout and a 120-second upstream read timeout, without redirects, retries or failover.
 
+### Startup and request logging
+
+After discovery and listener binding both succeed, the executable always prints one startup summary to stdout. Include the gateway version and list each server in numeric order with its label, optional prefix, model count and every routable public ID or alias. Escape control characters. Report totals and count ambiguous IDs separately.
+
+For each server, print only the hostname parsed from `OMLX<N>_ENDPOINT` and a masked hint such as `key=…7x` showing the last two characters of `OMLX<N>_API_KEY`. Mask the entire key if it has two characters or fewer. Never print any part of `GATEWAY_API_KEY` or a raw endpoint URL. Keep upstream hostnames and key hints confined to this summary. Redact them before sharing logs.
+
 Write one stdout line per request, including rejections, when headers are ready. Limit it to the method, matched route or `unmatched`, status and milliseconds to headers. For routed chats only, add the escaped catalog ID and the numbered backend label (`omlx1`, `omlx2`, etc.). Never include raw URLs, queries, headers, credentials, addresses, payloads or raw errors. Do not collect metrics or telemetry.
 
 ## Packaging and distribution
@@ -52,7 +58,8 @@ Use `async-openai` as a test-only client to check standard OpenAI compatibility.
 
 Use the mock servers to exercise cases that are hard to reproduce safely on live hardware:
 
-- Check both public routes with valid, missing, invalid and duplicate bearer headers. Keep client keys separate from upstream credentials. Verify that errors and stdout reveal neither credentials nor upstream addresses. When multiple keys are supported, verify that revoking one leaves another working.
+- Capture binary startup with synthetic hosts and keys. Check that the summary appears once on success and never on failure. Verify each hostname and masked suffix, including full masking for short keys. Keep real hostnames and key hints out of test reports and CI artifacts.
+- Check both public routes with valid, missing, invalid and duplicate bearer headers. Keep client keys separate from upstream credentials. Verify that errors, request logs and HTTP responses reveal neither credentials nor upstream addresses, including the startup hints. When multiple keys are supported, verify that revoking one leaves another working.
 - Check internal `GET /healthz` and deny unlisted routes and methods. Test timeouts, unavailable servers, malformed upstream responses, and client disconnects without disrupting a real server.
 - Cover ordinary JSON replies, streamed responses, and tool calls with tool results. Have the mock send one event and hold the stream open. Require the client to receive that event within a timeout before letting the mock finish. This catches buffering that a final-response comparison would miss.
 
