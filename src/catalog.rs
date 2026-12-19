@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::{collections::HashMap, fmt::Write, time::Duration};
 
 use axum::body::{Body, Bytes, to_bytes};
 use reqwest::{Client, Url};
@@ -77,8 +74,11 @@ pub struct Route {
     pub original: Option<String>,
 }
 
-pub fn merge(catalogs: Vec<Catalog>, backends: &[Backend]) -> (Bytes, HashMap<String, Route>) {
-    let mut seen = HashSet::new();
+pub fn merge(
+    catalogs: Vec<Catalog>,
+    backends: &[Backend],
+) -> (Bytes, HashMap<String, Route>, String) {
+    let mut counts = HashMap::new();
     let mut routes = HashMap::new();
     let mut data = Vec::new();
     for (index, catalog) in catalogs.into_iter().enumerate() {
@@ -88,7 +88,9 @@ pub fn merge(catalogs: Vec<Catalog>, backends: &[Backend]) -> (Bytes, HashMap<St
                 std::mem::replace(&mut model.id, public)
             });
             // Even a non-chat advertisement makes a matching public ID ambiguous.
-            if !seen.insert(model.id.clone()) {
+            let count = counts.entry(model.id.clone()).or_insert(0);
+            *count += 1;
+            if *count > 1 {
                 routes.remove(&model.id);
             } else if matches!(model.model_type.as_deref(), Some("llm" | "vlm")) {
                 routes.insert(model.id.clone(), Route { index, original });
@@ -97,9 +99,52 @@ pub fn merge(catalogs: Vec<Catalog>, backends: &[Backend]) -> (Bytes, HashMap<St
         }
     }
     data.retain(|model| routes.contains_key(&model.id));
+    let ambiguous = counts.values().filter(|&&count| count > 1).count();
+    let mut ids = vec![Vec::new(); backends.len()];
+    for model in &data {
+        ids[routes[&model.id].index].push(model.id.as_str());
+    }
+    let summary = startup_summary(backends, ids, ambiguous);
     let catalog = Catalog {
         object: "list".into(),
         data,
     };
-    (serde_json::to_vec(&catalog).unwrap().into(), routes)
+    (
+        serde_json::to_vec(&catalog).unwrap().into(),
+        routes,
+        summary,
+    )
+}
+
+fn startup_summary(backends: &[Backend], ids: Vec<Vec<&str>>, ambiguous: usize) -> String {
+    let mut out = format!("oMLX Gateway v{}\n", env!("CARGO_PKG_VERSION"));
+    let mut total = 0;
+    for (index, (server, models)) in backends.iter().zip(ids).enumerate() {
+        let host = server.chat_url.host_str().unwrap();
+        // Validated keys are ASCII. Never show an entire short key.
+        let key = &server.key;
+        let suffix = if key.len() > 2 {
+            &key[key.len() - 2..]
+        } else {
+            ""
+        };
+        write!(out, "\nomlx{}  {host}  key=…{suffix}", index + 1).unwrap();
+        if let Some(prefix) = &server.prefix {
+            write!(out, "  prefix={prefix}").unwrap();
+        }
+        writeln!(out, "  models={}", models.len()).unwrap();
+        total += models.len();
+        for id in models {
+            writeln!(out, "  {id:?}").unwrap();
+        }
+    }
+    if ambiguous > 0 {
+        writeln!(
+            out,
+            "\nAmbiguous IDs excluded: {ambiguous}. Set distinct OMLX<N>_PREFIX values."
+        )
+        .unwrap();
+    }
+    write!(out, "\nTotal: models={total}  servers={}", backends.len()).unwrap();
+    out
 }

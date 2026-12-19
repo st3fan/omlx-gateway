@@ -128,7 +128,7 @@ async fn two_live_servers() {
             key,
             prefix: None,
         });
-    let app = omlx_gateway::gateway(&key, upstreams).await.unwrap();
+    let (app, _) = omlx_gateway::gateway(&key, upstreams).await.unwrap();
     let gateway = (common::serve(app).await, key);
     let catalogs = [
         models(&client, &servers[0]).await,

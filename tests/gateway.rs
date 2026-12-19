@@ -199,7 +199,7 @@ impl Fixture {
                 key,
                 prefix: prefix.map(str::to_owned),
             });
-        let app = gateway(KEY, upstreams).await.unwrap();
+        let (app, _) = gateway(KEY, upstreams).await.unwrap();
         let mut seen = Vec::new();
         for _ in 0..2 {
             let call = calls.try_recv().unwrap();
@@ -334,6 +334,15 @@ async fn docker_smoke() {
         let call = calls.try_recv().unwrap();
         let key = if call.server == 1 { FIRST } else { SECOND };
         assert_eq!(call.headers["authorization"], format!("Bearer {key}"));
+    }
+    let logs = docker(&["logs", &container.0]);
+    assert!(logs.starts_with(concat!("oMLX Gateway v", env!("CARGO_PKG_VERSION"))));
+    assert_eq!(logs.matches("oMLX Gateway").count(), 1);
+    assert_eq!(logs.matches(&bridge).count(), 2);
+    assert_eq!(logs.matches("key=…et").count(), 2);
+    assert!(logs.contains("Total: models=8  servers=2"));
+    for private in [KEY, FIRST, SECOND, &one, &two] {
+        assert!(!logs.contains(private));
     }
 }
 
@@ -736,7 +745,7 @@ async fn routes_by_server_number_not_discovery_order() {
                 .route("/v1/chat/completions", chat);
             servers.push(server(serve(app).await, &format!("key-{n}")));
         }
-        let app = tokio::time::timeout(Duration::from_secs(5), gateway(KEY, servers))
+        let (app, _) = tokio::time::timeout(Duration::from_secs(5), gateway(KEY, servers))
             .await
             .expect("discovery did not run concurrently")
             .unwrap();
@@ -783,6 +792,80 @@ async fn routes_by_server_number_not_discovery_order() {
         assert_eq!(reply["server"], count);
         if count == 3 {
             assert_eq!(chat("overlap").send().await.unwrap().status(), 404);
+        }
+    }
+}
+
+#[tokio::test]
+async fn startup_summary_lists_only_public_routes_and_masks_keys() {
+    let (tx, _calls) = mpsc::unbounded_channel();
+    let [(one, _), (two, _)] =
+        Fixture::mocks(Ipv4Addr::LOCALHOST, tx, Arc::new(Notify::new())).await;
+    let mut first = server(one, "private-7x");
+    first.prefix = Some("Mac".into());
+    let (_, summary) = gateway(KEY, [first, server(two.clone(), "xy"), server(two, "z")])
+        .await
+        .unwrap();
+    assert_eq!(
+        summary,
+        format!(
+            r#"oMLX Gateway v{}
+
+omlx1  127.0.0.1  key=…7x  prefix=Mac  models=5
+  "Mac/small"
+  "Mac/alias\nquoted\""
+  "Mac/shared"
+  "Mac/org/shared"
+  "Mac/mixed"
+
+omlx2  127.0.0.1  key=…  models=0
+
+omlx3  127.0.0.1  key=…  models=0
+
+Ambiguous IDs excluded: 6. Set distinct OMLX<N>_PREFIX values.
+
+Total: models=5  servers=3"#,
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+}
+
+#[tokio::test]
+async fn failed_discovery_or_bind_never_prints_the_summary() {
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    for (status, expected) in [
+        (StatusCode::UNAUTHORIZED, "discovery failed"),
+        (StatusCode::OK, "cannot listen"),
+    ] {
+        let endpoint = serve(Router::new().route(
+            "/v1/models",
+            get(move || async move {
+                (
+                    status,
+                    Json(json!({"object":"list","data":[model("private-model", "llm")]})),
+                )
+            }),
+        ))
+        .await;
+        let bind = occupied.local_addr().unwrap().to_string();
+        let output = tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_omlx-gateway"))
+                .env_clear()
+                .env("GATEWAY_API_KEY", KEY)
+                .env("GATEWAY_BIND_ADDR", bind)
+                .env("OMLX1_ENDPOINT", endpoint)
+                .env("OMLX1_API_KEY", "private-7x")
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(expected));
+        for private in ["127.0.0.1", "7x", KEY, "private"] {
+            assert!(!error.contains(private));
         }
     }
 }

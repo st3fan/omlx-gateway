@@ -52,7 +52,7 @@ async fn main() -> Result<(), String> {
             .and_then(|s| s.parse().ok())
             .ok_or("invalid GATEWAY_BIND_ADDR: expected IP:port")?,
     };
-    let app = omlx_gateway::gateway(
+    let (app, summary) = omlx_gateway::gateway(
         &env::var("GATEWAY_API_KEY").unwrap_or_default(),
         upstreams(env::vars_os())?,
     )
@@ -60,6 +60,8 @@ async fn main() -> Result<(), String> {
     let listener = TcpListener::bind(bind)
         .await
         .map_err(|_| "cannot listen on gateway address")?;
+    println!("{summary}");
+    drop(summary);
     axum::serve(listener, app)
         .await
         .map_err(|_| "gateway stopped unexpectedly".into())

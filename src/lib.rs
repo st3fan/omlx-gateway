@@ -44,7 +44,7 @@ struct Gateway {
 pub async fn gateway(
     key: &str,
     upstreams: impl IntoIterator<Item = Upstream>,
-) -> Result<Router, String> {
+) -> Result<(Router, String), String> {
     let valid_key = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic() && b != b',');
     if !valid_key(key) {
         return Err("missing or invalid GATEWAY_API_KEY".into());
@@ -93,7 +93,7 @@ pub async fn gateway(
             .map_err(|error| format!("omlx{number}: {error}"))
     }))
     .await?;
-    let (models, routes) = catalog::merge(catalogs, &backends);
+    let (models, routes, summary) = catalog::merge(catalogs, &backends);
     let state = Arc::new(Gateway {
         key: key.into(),
         client,
@@ -101,7 +101,7 @@ pub async fn gateway(
         models,
         routes,
     });
-    Ok(Router::new()
+    let app = Router::new()
         .route("/v1/models", get(models_list).head(method_denied))
         .route("/v1/chat/completions", post(chat))
         .method_not_allowed_fallback(method_denied)
@@ -109,7 +109,8 @@ pub async fn gateway(
         .fallback(|| async { error(StatusCode::NOT_FOUND, "Unknown route") })
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(middleware::from_fn(log_request))
-        .with_state(state))
+        .with_state(state);
+    Ok((app, summary))
 }
 
 async fn authenticate(State(gateway): State<Arc<Gateway>>, req: Request, next: Next) -> Response {
