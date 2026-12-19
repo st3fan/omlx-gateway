@@ -19,7 +19,7 @@ Treat every request as untrusted, even behind Caddy or a Cloudflare Tunnel. Auth
 | --- | --- | --- |
 | `GET /v1/models` | Gateway bearer key | List available chat models |
 | `POST /v1/chat/completions` | Gateway bearer key | Generate a reply to chat messages |
-| `POST /v1/completions` | Gateway bearer key | Continue one raw text prompt on an `llm` model |
+| `POST /v1/completions` | Gateway bearer key | Continue one raw text prompt using the same model catalog as chat |
 | `GET /healthz` | Internal only | Check that the gateway is running |
 
 Deny all other operations by default. Keep the gateway stateless. Retain no inference data and emit no metrics or telemetry.

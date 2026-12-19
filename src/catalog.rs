@@ -71,7 +71,6 @@ struct Model {
 pub struct Route {
     pub index: usize,
     pub original: Option<String>,
-    pub supports_text: bool,
 }
 
 pub fn merge(
@@ -93,15 +92,7 @@ pub fn merge(
             if *count > 1 {
                 routes.remove(&model.id);
             } else if matches!(model.model_type.as_deref(), Some("llm" | "vlm")) {
-                let supports_text = model.model_type.as_deref() == Some("llm");
-                routes.insert(
-                    model.id.clone(),
-                    Route {
-                        index,
-                        original,
-                        supports_text,
-                    },
-                );
+                routes.insert(model.id.clone(), Route { index, original });
                 data.push(model);
             }
         }

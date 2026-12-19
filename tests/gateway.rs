@@ -167,7 +167,7 @@ impl Fixture {
                 vec![
                     model("big", "vlm"),
                     model("shared", "vlm"),
-                    model("org/shared", "llm"),
+                    model("org/shared", "vlm"),
                     model("embed", "embedding"),
                     model("mixed", "reranker"),
                     model("collision/small", "embedding"),
@@ -362,7 +362,7 @@ async fn docker_smoke() {
             model("MacBookPro/mixed", "llm"),
             model("big", "vlm"),
             model("shared", "vlm"),
-            model("org/shared", "llm")
+            model("org/shared", "vlm")
         ])
     );
     for _ in 0..2 {
@@ -492,7 +492,7 @@ async fn mixed_catalog_rejects_literal_collisions_and_preserves_unprefixed_ids()
             model("collision/mixed", "llm"),
             model("big", "vlm"),
             model("shared", "vlm"),
-            model("org/shared", "llm")
+            model("org/shared", "vlm")
         ])
     );
     assert_eq!(
@@ -608,6 +608,7 @@ async fn text_completions_preserve_prompts_and_translate_only_the_model() {
 async fn text_completions_stream_and_cancel() {
     for (prefix, id, returned) in [
         (None, "small", "resolved"),
+        (None, "big", "resolved"),
         (Some("Mac"), "Mac/small", "Mac/small"),
     ] {
         let f = Fixture::with_prefixes([prefix, None]).await;
@@ -889,7 +890,7 @@ async fn text_completions_reject_unsupported_requests_before_forwarding() {
             "{body}"
         );
     }
-    for model in ["big", "shared", "mixed", "embed", "missing"] {
+    for model in ["shared", "mixed", "embed", "missing"] {
         let response = f
             .text()
             .json(&json!({"model":model,"prompt":"Hi"}))

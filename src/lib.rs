@@ -167,11 +167,7 @@ async fn complete(
         };
         return error(StatusCode::BAD_REQUEST, message);
     };
-    let Some(route) = gateway
-        .routes
-        .get(&model)
-        .filter(|r| !text || r.supports_text)
-    else {
+    let Some(route) = gateway.routes.get(&model) else {
         return error(StatusCode::NOT_FOUND, "Unknown or ambiguous model");
     };
     let backend = &gateway.backends[route.index];

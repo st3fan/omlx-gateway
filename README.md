@@ -126,7 +126,7 @@ See [image tags](TECHNOLOGY.md#packaging-and-distribution) and [testing](TECHNOL
 
 `POST /v1/completions` continues a single raw string. Use a [local build](#running-locally) or the `:develop` image from `main`. The `:0.2.0` image predates this endpoint.
 
-Use the client variables [above](#configuring-opencode) and replace `MacBookPro/Qwen3-8B` with an ID from `GET /v1/models` whose `model_type` is `llm`. Read the generated text from `choices[0].text`:
+Use the client variables [above](#configuring-opencode) and replace `MacBookPro/Qwen3-8B` with any ID from `GET /v1/models`. Both `llm` and `vlm` models accept text prompts. Read the generated text from `choices[0].text`:
 
 ```sh
 curl -sS "$OMLX_GATEWAY_BASE_URL/completions" \
