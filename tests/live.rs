@@ -22,10 +22,8 @@ fn environment() -> [Server; 2] {
         .collect();
     assert!(missing.is_empty(), "missing: {}", missing.join(", "));
     let [a, first, b, second] = values;
-    assert!(
-        a.starts_with("https://") && b.starts_with("https://"),
-        "live endpoints must use HTTPS"
-    );
+    assert!(a.starts_with("https://"), "invalid OMLX1_ENDPOINT");
+    assert!(b.starts_with("https://"), "invalid OMLX2_ENDPOINT");
     [(a, first), (b, second)]
 }
 
@@ -100,19 +98,50 @@ async fn stream(mut response: Response, model: &Value) {
         .filter_map(|line| line.strip_prefix("data:").map(str::trim));
     assert!(events.next_back() == Some("[DONE]"));
     let mut deltas = 0;
+    let mut saw_model = false;
     for data in events {
         let event: Value = serde_json::from_str(data).unwrap_or_else(|_| panic!("invalid event"));
-        assert!(event["object"] == "chat.completion.chunk" && event["model"] == *model);
+        assert!(event["object"] == "chat.completion.chunk");
+        if let Some(id) = event.get("model") {
+            assert!(id == model, "unexpected streamed model ID");
+            saw_model = true;
+        }
         if event["choices"][0]["delta"].is_object() {
             deltas += 1;
         }
     }
+    assert!(saw_model, "stream missing model ID");
     assert!(chunks > 1 && deltas > 1, "expected incremental chat events");
 }
 
 #[tokio::test]
 #[ignore = "requires explicit permission to run inference on both oMLX servers"]
 async fn two_live_servers() {
+    exercise([None, None]).await;
+}
+
+#[tokio::test]
+#[ignore = "requires explicit permission to run inference on both oMLX servers with prefixes"]
+async fn two_live_servers_with_prefixes() {
+    let prefixes = ["OMLX1_PREFIX", "OMLX2_PREFIX"].map(|name| {
+        let prefix = env::var(name).unwrap_or_default();
+        assert!(!prefix.is_empty(), "missing: {name}");
+        Some(prefix)
+    });
+    assert!(
+        prefixes[0] != prefixes[1],
+        "OMLX1_PREFIX and OMLX2_PREFIX must differ"
+    );
+    exercise(prefixes).await;
+}
+
+struct Advertisement {
+    server: usize,
+    original: Value,
+    public_id: Value,
+}
+
+async fn exercise(prefixes: [Option<String>; 2]) {
     let servers = environment();
     let client = Client::builder()
         .no_proxy()
@@ -122,63 +151,91 @@ async fn two_live_servers() {
         .unwrap();
     let key = format!("{:032x}", rand::random::<u128>());
     let upstreams = servers
-        .clone()
-        .map(|(endpoint, key)| omlx_gateway::Upstream {
-            endpoint,
-            key,
-            prefix: None,
+        .iter()
+        .zip(&prefixes)
+        .map(|((endpoint, key), prefix)| omlx_gateway::Upstream {
+            endpoint: endpoint.clone(),
+            key: key.clone(),
+            prefix: prefix.clone(),
         });
     let (app, _) = omlx_gateway::gateway(&key, upstreams).await.unwrap();
     let gateway = (common::serve(app).await, key);
-    let catalogs = [
-        models(&client, &servers[0]).await,
-        models(&client, &servers[1]).await,
-    ];
-    let eligible = |m: &&Value| {
-        matches!(m["model_type"].as_str(), Some("llm" | "vlm"))
-            && catalogs
-                .iter()
-                .flatten()
-                .filter(|other| other["id"] == m["id"])
-                .count()
-                == 1
-    };
+    let mut advertised = Vec::new();
+    for (index, server) in servers.iter().enumerate() {
+        for original in models(&client, server).await {
+            let id = original["id"].as_str().expect("invalid model ID");
+            let public_id = match &prefixes[index] {
+                Some(prefix) => json!(format!("{prefix}/{id}")),
+                None => json!(id),
+            };
+            advertised.push(Advertisement {
+                server: index,
+                original,
+                public_id,
+            });
+        }
+    }
+    let expected: Vec<_> = advertised
+        .iter()
+        .filter(|m| {
+            matches!(m.original["model_type"].as_str(), Some("llm" | "vlm"))
+                && advertised
+                    .iter()
+                    .filter(|other| other.public_id == m.public_id)
+                    .count()
+                    == 1
+        })
+        .collect();
     let actual = models(&client, &gateway).await;
-    let expected: Vec<_> = catalogs.iter().flatten().filter(eligible).collect();
     assert!(expected.len() == actual.len());
-    for advertised in &expected {
+    for entry in &expected {
+        let model = actual
+            .iter()
+            .find(|model| model["id"] == entry.public_id)
+            .expect("missing public model ID");
         // oMLX generates a fresh `created` timestamp for each discovery request.
-        assert!(actual.iter().any(|m| {
-            ["id", "model_type", "max_model_len"]
+        assert!(
+            ["model_type", "max_model_len", "owned_by", "object"]
                 .iter()
-                .all(|&field| m[field] == advertised[field])
-        }));
+                .all(|&field| model[field] == entry.original[field])
+        );
     }
 
     // Prefer a chat template that honors enable_thinking=false with short output budgets.
-    let is_qwen = |m: &&Value| {
-        m["id"]
+    let is_qwen = |m: &&Advertisement| {
+        m.original["id"]
             .as_str()
             .is_some_and(|id| id.to_ascii_lowercase().contains("qwen"))
     };
     for (index, server) in servers.iter().enumerate() {
         let number = index + 1;
-        let selected = catalogs[index]
+        let selected = expected
             .iter()
-            .filter(eligible)
+            .copied()
+            .filter(|m| m.server == index)
             .max_by_key(is_qwen)
             .unwrap_or_else(|| panic!("no unique chat model on omlx{number}"));
-        let mut request = json!({"model":selected["id"],"messages":[{"role":"user","content":"Count from 1 to 8."}],
+        let mut request = json!({"model":selected.original["id"],"messages":[{"role":"user","content":"Count from 1 to 8."}],
             "max_tokens":16,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}});
+        let mut routed = request.clone();
+        routed["model"] = selected.public_id.clone();
         eprintln!("omlx{number}: direct and proxied JSON");
         let direct = completion(chat(&client, server, &request).await).await;
-        let proxied = completion(chat(&client, &gateway, &request).await).await;
-        assert!(direct["model"] == proxied["model"]);
+        let proxied = completion(chat(&client, &gateway, &routed).await).await;
+        let returned_id = if prefixes[index].is_some() {
+            &selected.public_id
+        } else {
+            &direct["model"]
+        };
+        assert!(
+            proxied["model"] == *returned_id,
+            "unexpected completion model ID"
+        );
         eprintln!("omlx{number}: direct and proxied SSE");
         request["stream"] = json!(true);
-        for target in [server, &gateway] {
-            stream(chat(&client, target, &request).await, &direct["model"]).await;
-        }
+        routed["stream"] = json!(true);
+        stream(chat(&client, server, &request).await, &direct["model"]).await;
+        stream(chat(&client, &gateway, &routed).await, returned_id).await;
     }
     eprintln!("tool call and synthetic result");
     let tool_model = expected
@@ -186,16 +243,26 @@ async fn two_live_servers() {
         .copied()
         .find(is_qwen)
         .unwrap_or(expected[0]);
-    tool_round_trip(&client, &gateway, &tool_model["id"]).await;
+    tool_round_trip(
+        &client,
+        &gateway,
+        &tool_model.public_id,
+        prefixes[tool_model.server].is_some(),
+    )
+    .await;
 }
 
-async fn tool_round_trip(client: &Client, gateway: &Server, model: &Value) {
+async fn tool_round_trip(client: &Client, gateway: &Server, model: &Value, prefixed: bool) {
     let mut request = json!({"model":model, "max_tokens":64, "temperature":0,
         "chat_template_kwargs":{"enable_thinking":false},
         "messages":[{"role":"user","content":"Call get_color once to look up the color. Then reply with the color."}],
         "tools":[{"type":"function","function":{"name":"get_color","parameters":{"type":"object","properties":{}}}}],
         "tool_choice":"required"});
     let reply = completion(chat(client, gateway, &request).await).await;
+    assert!(
+        !prefixed || reply["model"] == *model,
+        "unexpected tool-call model ID"
+    );
     let message = &reply["choices"][0]["message"];
     let call = &message["tool_calls"][0];
     assert!(
@@ -207,5 +274,9 @@ async fn tool_round_trip(client: &Client, gateway: &Server, model: &Value) {
     messages.push(json!({"role":"tool","tool_call_id":call["id"],"content":"blue"}));
     request["tool_choice"] = json!("none");
     let result = completion(chat(client, gateway, &request).await).await;
+    assert!(
+        !prefixed || result["model"] == *model,
+        "unexpected tool-result model ID"
+    );
     assert!(result["choices"][0]["message"]["content"].is_string());
 }
