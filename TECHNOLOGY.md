@@ -18,7 +18,7 @@ Keep `openai-protocol` out of the runtime unless a specific validation requireme
 
 ### Local gateway scope
 
-Version 0.1.0 binds to loopback with one independent gateway key and two configured oMLX origins. Discover both catalogs concurrently at startup with a 15-second timeout per server. Require both before serving, since a missing catalog could hide a duplicate ID. The catalog stays fixed until restart. Limit each catalog and each chat request to 4 MiB. Use a 10-second connection timeout and a 120-second upstream read timeout, without redirects, retries or failover.
+Version 0.1.0 uses one independent gateway key and two configured oMLX origins. Discover both catalogs concurrently at startup with a 15-second timeout per server. Require both before serving, since a missing catalog could hide a duplicate ID. The catalog stays fixed until restart. Limit each catalog and each chat request to 4 MiB. Use a 10-second connection timeout and a 120-second upstream read timeout, without redirects, retries or failover.
 
 Write one stdout line per request, including rejections, when headers are ready. Limit it to the method, matched route or `unmatched`, status and milliseconds to headers. For routed chats only, add the escaped catalog ID and `omlx1` or `omlx2`. Never include raw URLs, queries, headers, credentials, addresses, payloads or raw errors. Do not collect metrics or telemetry.
 
@@ -26,17 +26,21 @@ Write one stdout line per request, including rejections, when headers are ready.
 
 Build a single native executable for each target. Distribute the gateway as a multi-platform Docker image at `ghcr.io/st3fan/omlx-gateway` in GitHub Container Registry (GHCR). Support both `linux/amd64` and `linux/arm64` so Docker can select the native build on Intel, AMD, and Apple Silicon hosts.
 
+Build the locked release binary on each native runner and copy it into a non-root distroless runtime with CA certificates. Combine the two tested images into one OCI index. Only the publishing job can write packages. It publishes `develop` for the current `main` commit or both `X.Y.Z` and `latest` for a published stable GitHub Release. A leading `v` is optional on the release tag.
+
 ## Hosting and deployment
+
+The executable defaults to `127.0.0.1:8080`. The image sets `GATEWAY_BIND_ADDR=0.0.0.0:8080` so Docker can forward traffic into the container. Publish only to host loopback and keep other containers on the network trusted.
 
 Run the gateway with Docker Compose. The default deployment runs the gateway container on the same Mac as oMLX. Make the upstream oMLX URL configurable at runtime so the gateway can also run on a separate machine without rebuilding the image.
 
 ## Testing strategy
 
-The default suite must run offline, even when live credentials are present. Live tests require an explicit request. Docker distribution, deployment, per-client key revocation and `/healthz` checks apply to later versions.
+The default suite must run offline, even when live credentials are present. Live tests require an explicit request. Deployment, per-client key revocation and `/healthz` checks apply to later versions.
 
 ### Local development and CI
 
-Run `cargo fmt --check`, `cargo clippy`, and `cargo test` on each change. After fetching dependencies, run these checks without external services, models, or credentials. Use synthetic data to test the [gateway contract](OBJECTIVE.md) at two levels:
+Every pull request, push to `main` and published stable release runs `cargo fmt --check`, `cargo fetch --locked`, `cargo clippy --frozen --all-targets -- -D warnings`, `cargo build --frozen` and `cargo test --frozen`. After fetching dependencies, the Rust checks need no external services, models or credentials. Use synthetic data to test the [gateway contract](OBJECTIVE.md) at two levels:
 
 - Check configuration, key validation and catalog merging. Preserve chat model IDs and aliases, exclude non-chat models, and reject unknown or ambiguous IDs. Check that a duplicate disappears from the catalog without affecting unrelated models.
 - Integration tests run the gateway against two local mock oMLX servers with distinct catalogs and responses. Verify that `GET /v1/models` combines their catalogs and `POST /v1/chat/completions` reaches only the selected server. For rejected requests, assert that neither server receives a chat request.
@@ -48,6 +52,17 @@ Use the mock servers to exercise cases that are hard to reproduce safely on live
 - Check both public routes with valid, missing, invalid and duplicate bearer headers. Keep client keys separate from upstream credentials. Verify that errors and stdout reveal neither credentials nor upstream addresses. When multiple keys are supported, verify that revoking one leaves another working.
 - Check internal `GET /healthz` and deny unlisted routes and methods. Test timeouts, unavailable servers, malformed upstream responses, and client disconnects without disrupting a real server.
 - Cover ordinary JSON replies, streamed responses, and tool calls with tool results. Have the mock send one event and hold the stream open. Require the client to receive that event within a timeout before letting the mock finish. This catches buffering that a final-response comparison would miss.
+
+### Container smoke test
+
+CI also runs the packaged gateway against the same two synthetic servers on the Linux Docker bridge. It checks that unauthenticated discovery fails, the gateway sends each upstream its own key and the authenticated catalog combines both servers. To reproduce on Linux with a local Docker daemon:
+
+```sh
+docker build -t omlx-gateway:ci .
+cargo test --locked --test gateway -- --ignored --exact docker_smoke
+```
+
+The test publishes an ephemeral loopback port and removes the container when it finishes. Keep the test target and name explicit so the live suite stays disabled.
 
 ### Live test environment
 
