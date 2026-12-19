@@ -36,3 +36,33 @@ Chat requests must be JSON objects up to 4 MiB with exactly one top-level `model
 Stdout shows the method, route, status, and milliseconds to response headers. Routed chats also show the model ID and `omlx1` or `omlx2`. This timing excludes the rest of the stream. Treat model names as visible to anyone who can read stdout.
 
 Run `cargo test` for the offline suite. The [testing strategy](TECHNOLOGY.md#testing-strategy) describes the separate opt-in live checks.
+
+## Configuring OpenCode
+
+Add this provider to `opencode.json`. OpenCode discovers the models from both servers through `GET /v1/models` and lists them under **Local LLM**.
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "local": {
+      "name": "Local LLM",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "{env:OMLX_GATEWAY_BASE_URL}",
+        "apiKey": "{env:OMLX_GATEWAY_API_KEY}"
+      },
+      "discovery": {
+        "format": "openai"
+      }
+    }
+  }
+}
+```
+
+Set these variables in the shell where you start OpenCode. Replace the example URL with your gateway's base URL, including `/v1` (`http://127.0.0.1:8080/v1` for local testing). Set `OMLX_GATEWAY_API_KEY` to the gateway's `GATEWAY_API_KEY`. Keep both upstream keys on the gateway.
+
+```sh
+export OMLX_GATEWAY_BASE_URL=https://your.gateway.her/v1
+export OMLX_GATEWAY_API_KEY=your-api-key-here
+```
