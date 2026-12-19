@@ -19,6 +19,8 @@ Start with `OMLX1_ENDPOINT` and `OMLX1_API_KEY`. Existing two-server setups work
 
 The gateway rejects gaps, incomplete pairs and empty values before contacting any server. It fetches all catalogs concurrently and starts listening only if every lookup succeeds. Restart after changing servers, models, aliases, prefixes or keys.
 
+On every successful startup, the gateway prints each server’s hostname, masked upstream key (last two characters only), and routable model IDs. It masks keys of two characters or fewer completely. Redact the startup summary before sharing logs.
+
 ### Distinguish models by server
 
 If two servers offer `Qwen3-8B`, give each a prefix to select them separately:
