@@ -6,8 +6,8 @@ Give developers who run their own oMLX servers one secure, OpenAI-compatible end
 
 ## Desired outcomes
 
-- Clients see one catalog of chat-capable models across all configured oMLX servers. Preserve the IDs and aliases that oMLX advertises.
-- The client chooses a model by ID. Route the request only to the server that advertises it. If several servers advertise the same ID, omit it from the catalog and reject requests for it until the operator makes it unique. Never substitute another model.
+- Clients see one catalog of chat-capable models across all configured oMLX servers. Preserve the IDs and aliases that oMLX advertises by default. Let operators prefix them by server so clients can choose between copies of the same model.
+- Route each public ID only to its corresponding server and original model. If a public ID is ambiguous, omit it from the catalog and reject requests for it. Never substitute another model.
 - OpenCode and Pi can use models on any server. Preserve ordinary and streamed chat responses and tool calls for models that support them.
 - Operators can issue and revoke a separate API key for each client through local configuration. All valid keys grant the same access. Revoking one leaves the others working.
 

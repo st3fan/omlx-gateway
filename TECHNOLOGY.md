@@ -10,15 +10,16 @@ Use Serde and `serde_json` to parse the fields the gateway needs for discovery, 
 
 Authenticate clients on both public routes. Use the configured upstream's credentials for outbound requests. Never forward the client's bearer key or expose upstream addresses and credentials in errors or response headers.
 
-- For `GET /v1/models`, use small oMLX-aware types to filter and merge the catalogs. Preserve advertised IDs, aliases, and metadata such as `model_type` and `max_model_len`. List only chat-capable IDs that identify a single upstream.
-- For `POST /v1/chat/completions`, enforce a body size limit and validate the JSON. Require exactly one top-level `model` field and reject unknown or ambiguous IDs. Forward the accepted request body byte for byte to the selected upstream.
-- Relay successful chat responses unchanged. Forward server-sent events as bytes as they arrive, without buffering the full response or reconstructing tool calls.
+- For `GET /v1/models`, preserve IDs and aliases by default. When a server has a prefix, publish `prefix/original-id`. Check for duplicate public IDs across all advertisements before filtering for chat capability. Preserve metadata such as `model_type` and `max_model_len`.
+- For `POST /v1/chat/completions`, enforce a body size limit and validate the JSON. Require exactly one top-level `model` field. Look up the exact public ID in the merged catalog and reject unknown or ambiguous IDs. Never infer a destination by splitting the ID.
+- Forward unprefixed requests and successful responses byte for byte. On prefixed routes, replace only the top-level `model` token with the original ID on the request and the client-selected ID on the response, even when oMLX resolves an alias. Preserve other bytes, including tool arguments. Process server-sent events individually, passing through comments, events without `model` and `[DONE]`.
+- Limit each prefixed upstream JSON completion and each individual stream event to 4 MiB. Reject malformed or oversized completions with a generic 502. Abort an already started stream on invalid data. Never buffer a whole stream.
 
 Keep `openai-protocol` out of the runtime unless a specific validation requirement calls for deeper protocol parsing.
 
 ### Local gateway scope
 
-Use one independent gateway key and one or more oMLX origins. At startup, read `OMLX<N>_ENDPOINT` and `OMLX<N>_API_KEY` pairs from the environment. Require consecutive numbers from 1 without leading zeros. Validate all pairs before sending requests. Report configuration errors by variable name without including values.
+Use one independent gateway key and one or more oMLX origins. At startup, read `OMLX<N>_ENDPOINT` and `OMLX<N>_API_KEY` pairs and optional `OMLX<N>_PREFIX` labels from the environment. Require consecutive numbers from 1 without leading zeros. Validate all settings before sending requests. Report configuration errors by variable name without including values.
 
 Discover all catalogs concurrently with a 15-second timeout per server. Merge in numeric server order regardless of response order. Require every catalog before serving, since a missing catalog could hide a duplicate ID. The catalog stays fixed until restart. Limit each catalog and each chat request to 4 MiB. Use a 10-second connection timeout and a 120-second upstream read timeout, without redirects, retries or failover.
 
@@ -47,7 +48,7 @@ Every pull request, push to `main` and published stable release runs `cargo fmt 
 - Check configuration, key validation and catalog merging. Preserve chat model IDs and aliases, exclude non-chat models, and reject unknown or ambiguous IDs. Check that a duplicate disappears from the catalog without affecting unrelated models.
 - Run integration tests with one, two and three local mock oMLX servers. Verify that `GET /v1/models` preserves numeric order when servers reply out of order and `POST /v1/chat/completions` reaches only the selected server. For rejected requests, assert that no server receives a chat request.
 
-Use `async-openai` as a test-only client to check standard OpenAI compatibility. Also send raw JSON fixtures with oMLX extensions and compare the bytes received by the mock with those sent by the client. This catches changes an SDK might hide.
+Use `async-openai` as a test-only client to check standard OpenAI compatibility. Also send raw JSON fixtures with oMLX extensions and compare the bytes received by the mock with those sent by the client. Check that prefixes distinguish identical upstream IDs, literal collisions remain unavailable and only the top-level model value changes in either direction. Test split and combined events with a mock that reports a resolved alias.
 
 Use the mock servers to exercise cases that are hard to reproduce safely on live hardware:
 

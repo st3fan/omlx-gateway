@@ -11,7 +11,7 @@ use axum::{
     routing::{get, post},
 };
 use common::serve;
-use omlx_gateway::gateway;
+use omlx_gateway::{Upstream, gateway};
 use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::sync::{Barrier, Notify, mpsc};
@@ -20,9 +20,18 @@ use tokio_stream::wrappers::ReceiverStream;
 const KEY: &str = "client-secret";
 const FIRST: &str = "first-secret";
 const SECOND: &str = "second-secret";
-const EVENT: &str = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{}\"}}]}}]}\n\n";
+const TOOL_DELTA: &str = r#""choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"model\":\"resolved\"}"}}]}}]"#;
 const DONE: &str = "data: [DONE]\n\n";
 const TOOL_REPLY: &str = r#"{ "choices": [{"message":{"role":"assistant","tool_calls":[{"type":"function","id":"abc","function":{"name":"time","arguments":"{}"}}]}}] }"#;
+const ALIAS_REPLY: &str = r#"{ "id":"resolved", "model" : "resolved", "choices":[{"message":{"content":"resolved","model":"resolved"}}] }"#;
+
+fn server(endpoint: String, key: &str) -> Upstream {
+    Upstream {
+        endpoint,
+        key: key.into(),
+        prefix: None,
+    }
+}
 
 fn model(id: &str, kind: &str) -> Value {
     json!({"id":id, "object":"model", "created":17, "owned_by":"omlx",
@@ -38,11 +47,42 @@ struct Call {
 
 fn mock_chat(request: Value, key: &'static str, gate: Arc<Notify>) -> axum::response::Response {
     if request["stream"] == true {
-        let (tx, rx) = mpsc::channel::<Result<_, Infallible>>(1);
+        let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(1);
         tokio::spawn(async move {
-            tx.send(Ok(EVENT)).await.unwrap();
+            tx.send(Ok(": keepalive\r\n\r\ndata: {\"mo".into()))
+                .await
+                .unwrap();
+            tx.send(Ok(
+                "del\":\"resolved\",\r\ndata: \"delta\":{\"model\":\"resolved\"}}\r\n\r\n".into(),
+            ))
+            .await
+            .unwrap();
             gate.notified().await;
-            tx.send(Ok(DONE)).await.unwrap();
+            let bad_event = match request["test"].as_str() {
+                Some("broken") => Some("data: {\"model\":\"private\"\n\n".to_owned()),
+                Some("null") => Some("data: {\"model\":null}\n\n".to_owned()),
+                Some("truncated") => Some("data: {\"model\":\"private\"}".to_owned()),
+                Some("oversized") => Some(format!(
+                    "data: {{\"model\":\"private\"}}{}\n\n",
+                    " ".repeat(4 * 1024 * 1024)
+                )),
+                _ => None,
+            };
+            if let Some(event) = bad_event {
+                tx.send(Ok(event)).await.unwrap();
+                return;
+            }
+            tx.send(Ok(format!(
+                "data: {{\"model\":\"resolved\",{TOOL_DELTA}}}\n\n"
+            )))
+            .await
+            .unwrap();
+            tx.send(Ok(
+                "data: {\"model\":\"resolved\",\"usage\":{}}\n\ndata: {\"choices\":[]}\n\n".into(),
+            ))
+            .await
+            .unwrap();
+            tx.send(Ok(DONE.into())).await.unwrap();
         });
         return (
             [("content-type", "text/event-stream; charset=utf-8")],
@@ -51,6 +91,9 @@ fn mock_chat(request: Value, key: &'static str, gate: Arc<Notify>) -> axum::resp
             .into_response();
     }
     match request["test"].as_str() {
+        Some("alias") => ([("content-type", "application/json")], ALIAS_REPLY).into_response(),
+        Some("broken") => ([("content-type", "application/json")], r#"{"model":"private","model":"other"}"#).into_response(),
+        Some("oversized") => Json(json!({"model":"private","content":"x".repeat(4 * 1024 * 1024)})).into_response(),
         Some("redirect") => Redirect::temporary("/v1/models").into_response(),
         Some("failure") => (
             StatusCode::INTERNAL_SERVER_ERROR, [("x-private", key)], "private-error"
@@ -87,6 +130,7 @@ impl Fixture {
                     model("small", "llm"),
                     model("alias\nquoted\"", "vlm"),
                     model("shared", "llm"),
+                    model("org/shared", "llm"),
                     model("mixed", "llm"),
                 ],
             ),
@@ -96,8 +140,10 @@ impl Fixture {
                 vec![
                     model("big", "vlm"),
                     model("shared", "vlm"),
+                    model("org/shared", "vlm"),
                     model("embed", "embedding"),
                     model("mixed", "reranker"),
+                    model("collision/small", "embedding"),
                 ],
             ),
         ] {
@@ -138,10 +184,22 @@ impl Fixture {
     }
 
     async fn new() -> Self {
+        Self::with_prefixes([None, None]).await
+    }
+
+    async fn with_prefixes(prefixes: [Option<&str>; 2]) -> Self {
         let (tx, mut calls) = mpsc::unbounded_channel();
         let finish = Arc::new(Notify::new());
         let servers = Self::mocks(Ipv4Addr::LOCALHOST, tx, finish.clone()).await;
-        let app = gateway(KEY, servers).await.unwrap();
+        let upstreams = servers
+            .into_iter()
+            .zip(prefixes)
+            .map(|((endpoint, key), prefix)| Upstream {
+                endpoint,
+                key,
+                prefix: prefix.map(str::to_owned),
+            });
+        let app = gateway(KEY, upstreams).await.unwrap();
         let mut seen = Vec::new();
         for _ in 0..2 {
             let call = calls.try_recv().unwrap();
@@ -220,6 +278,8 @@ async fn docker_smoke() {
         "-e",
         &format!("OMLX1_API_KEY={FIRST}"),
         "-e",
+        "OMLX1_PREFIX=MacBookPro",
+        "-e",
         &format!("OMLX2_ENDPOINT={two}"),
         "-e",
         &format!("OMLX2_API_KEY={SECOND}"),
@@ -260,9 +320,14 @@ async fn docker_smoke() {
     assert_eq!(
         listing["data"],
         json!([
-            model("small", "llm"),
-            model("alias\nquoted\"", "vlm"),
-            model("big", "vlm")
+            model("MacBookPro/small", "llm"),
+            model("MacBookPro/alias\nquoted\"", "vlm"),
+            model("MacBookPro/shared", "llm"),
+            model("MacBookPro/org/shared", "llm"),
+            model("MacBookPro/mixed", "llm"),
+            model("big", "vlm"),
+            model("shared", "vlm"),
+            model("org/shared", "vlm")
         ])
     );
     for _ in 0..2 {
@@ -312,6 +377,161 @@ async fn catalog_and_sdk_chat() {
         assert_eq!(call.headers["authorization"], auth);
     }
     assert!(f.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn prefixed_models_route_by_exact_public_id() {
+    let mut f = Fixture::with_prefixes([Some("MacBookPro"), Some("studio_2.0-a")]).await;
+    for (id, original, n, key) in [
+        ("MacBookPro/shared", "shared", 1, FIRST),
+        ("studio_2.0-a/shared", "shared", 2, SECOND),
+        ("studio_2.0-a/org/shared", "org/shared", 2, SECOND),
+    ] {
+        let reply: Value = f
+            .chat()
+            .json(&json!({"model":id}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reply["model"], id);
+        let call = f.calls.try_recv().unwrap();
+        assert_eq!(call.server, n);
+        assert_eq!(call.headers["authorization"], format!("Bearer {key}"));
+        assert_eq!(call.body, json!({"model":original}).to_string());
+    }
+    for id in [
+        "small",
+        "shared",
+        "macbookpro/shared",
+        "MacBookPro/big",
+        "studio_2.0-a/embed",
+    ] {
+        assert_eq!(
+            f.chat()
+                .json(&json!({"model":id}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+    assert!(f.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn mixed_catalog_rejects_literal_collisions_and_preserves_unprefixed_ids() {
+    let mut f = Fixture::with_prefixes([Some("collision"), None]).await;
+    let listing: Value = f
+        .client
+        .get(format!("{}/v1/models", f.base))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        listing["data"],
+        json!([
+            model("collision/alias\nquoted\"", "vlm"),
+            model("collision/shared", "llm"),
+            model("collision/org/shared", "llm"),
+            model("collision/mixed", "llm"),
+            model("big", "vlm"),
+            model("shared", "vlm"),
+            model("org/shared", "vlm")
+        ])
+    );
+    assert_eq!(
+        f.chat()
+            .json(&json!({"model":"collision/small"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let raw = r#" {"model" : "shared", "test":"alias"} "#;
+    assert_eq!(
+        f.chat()
+            .body(raw)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        ALIAS_REPLY
+    );
+    let call = f.calls.try_recv().unwrap();
+    assert_eq!(call.server, 2);
+    assert_eq!(call.body, raw);
+    assert!(f.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn translates_only_the_top_level_model_token() {
+    let mut f = Fixture::with_prefixes([Some("Mac"), None]).await;
+    let raw = r#" { "nested":{"model":"Mac/alias\nquoted\""}, "mod\u0065l" : "Mac\/alias\nquoted\"", "test":"alias" } "#;
+    let reply = f
+        .chat()
+        .body(raw)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        f.calls.try_recv().unwrap().body,
+        r#" { "nested":{"model":"Mac/alias\nquoted\""}, "mod\u0065l" : "alias\nquoted\"", "test":"alias" } "#
+    );
+    assert_eq!(
+        reply,
+        r#"{ "id":"resolved", "model" : "Mac/alias\nquoted\"", "choices":[{"message":{"content":"resolved","model":"resolved"}}] }"#
+    );
+}
+
+#[tokio::test]
+async fn invalid_prefixed_completions_fail_closed() {
+    let f = Fixture::with_prefixes([Some("Mac"), None]).await;
+    for case in ["broken", "oversized", "tool"] {
+        let response = f
+            .chat()
+            .json(&json!({"model":"Mac/small","test":case}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 502);
+        assert!(!response.text().await.unwrap().contains("private"));
+    }
+    for case in ["broken", "oversized", "null", "truncated"] {
+        let mut response = f
+            .chat()
+            .json(&json!({"model":"Mac/small","stream":true,"test":case}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        f.finish.notify_one();
+        let mut received = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(bytes)) => received.extend_from_slice(&bytes),
+                Ok(None) => panic!("{case}: invalid event should abort the stream"),
+                Err(error) => {
+                    assert!(!error.is_timeout());
+                    break;
+                }
+            }
+        }
+        assert!(!String::from_utf8_lossy(&received).contains("private"));
+    }
 }
 
 #[tokio::test]
@@ -399,21 +619,34 @@ fn stdout_contains_only_request_summaries() {
 
 #[tokio::test]
 async fn streams_before_upstream_finishes() {
-    let f = Fixture::new().await;
-    let mut response = f
-        .chat()
-        .json(&json!({"model":"big", "stream":true}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.headers()["content-type"], "text/event-stream");
-    let mut bytes = Vec::new();
-    while bytes.len() < EVENT.len() {
-        bytes.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+    for (prefix, requested, returned) in [
+        (None, "big", "resolved"),
+        (Some("Studio"), "Studio/big", "Studio/big"),
+    ] {
+        let f = Fixture::with_prefixes([None, prefix]).await;
+        let mut response = f
+            .chat()
+            .json(&json!({"model":requested, "stream":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        let first = format!(
+            ": keepalive\r\n\r\ndata: {{\"model\":\"{returned}\",\r\ndata: \"delta\":{{\"model\":\"resolved\"}}}}\r\n\r\n"
+        );
+        let mut bytes = Vec::new();
+        while bytes.len() < first.len() {
+            bytes.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+        }
+        assert_eq!(bytes, first.as_bytes());
+        f.finish.notify_one();
+        assert_eq!(
+            response.text().await.unwrap(),
+            format!(
+                "data: {{\"model\":\"{returned}\",{TOOL_DELTA}}}\n\ndata: {{\"model\":\"{returned}\",\"usage\":{{}}}}\n\ndata: {{\"choices\":[]}}\n\n{DONE}"
+            )
+        );
     }
-    assert_eq!(bytes, EVENT.as_bytes());
-    f.finish.notify_one();
-    assert_eq!(response.text().await.unwrap(), DONE);
 }
 
 #[tokio::test]
@@ -501,7 +734,7 @@ async fn routes_by_server_number_not_discovery_order() {
             let app = Router::new()
                 .route("/v1/models", list)
                 .route("/v1/chat/completions", chat);
-            servers.push((serve(app).await, format!("key-{n}")));
+            servers.push(server(serve(app).await, &format!("key-{n}")));
         }
         let app = tokio::time::timeout(Duration::from_secs(5), gateway(KEY, servers))
             .await
@@ -588,6 +821,14 @@ fn binary_rejects_invalid_backend_configuration_before_discovery() {
     cmd.env("OMLX2_ENDPOINT", endpoint);
     rejects(&mut cmd, "OMLX2_API_KEY");
     cmd.env("OMLX2_API_KEY", SECOND);
+    for prefix in ["", "private/", "private name", "private\n", "privateß"] {
+        cmd.env("OMLX2_PREFIX", prefix);
+        rejects(&mut cmd, "OMLX2_PREFIX");
+    }
+    cmd.env_remove("OMLX2_PREFIX")
+        .env("OMLX4_PREFIX", "private");
+    rejects(&mut cmd, "OMLX4_PREFIX");
+    cmd.env_remove("OMLX4_PREFIX");
     for key in ["", "private key", KEY] {
         cmd.env("OMLX3_API_KEY", key);
         rejects(&mut cmd, "OMLX3_API_KEY");
@@ -606,7 +847,7 @@ async fn fails_closed_at_startup() {
         get(|| async { Json(json!({"object":"list","data":[]})) }),
     ))
     .await;
-    let upstreams = [(ok.clone(), FIRST.into()), (ok, SECOND.into())];
+    let upstreams = [server(ok.clone(), FIRST), server(ok, SECOND)];
     for bad in ["", " ", FIRST, SECOND] {
         assert!(gateway(bad, upstreams.clone()).await.is_err());
     }
@@ -616,7 +857,7 @@ async fn fails_closed_at_startup() {
         "https://example.test/v1",
         "http://user@example.test",
     ] {
-        let result = gateway(KEY, [(invalid.into(), FIRST.into()), upstreams[1].clone()]).await;
+        let result = gateway(KEY, [server(invalid.into(), FIRST), upstreams[1].clone()]).await;
         assert!(matches!(
             result.unwrap_err().as_str(),
             "OMLX1_ENDPOINT: invalid oMLX endpoint"
@@ -635,7 +876,7 @@ async fn fails_closed_at_startup() {
             [
                 upstreams[0].clone(),
                 upstreams[1].clone(),
-                (bad, "third-secret".into()),
+                server(bad, "third-secret"),
             ],
         )
         .await;
