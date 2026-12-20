@@ -2,8 +2,12 @@ name: CI
 
 on:
   pull_request:
+    paths-ignore:
+      - '**/*.md'
   push:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
   release:
     types: [published]
 
@@ -132,6 +136,13 @@ jobs:
         with:
           name: image-index
           path: bundle
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push'
+        with:
+          ref: main
+          path: main
+          fetch-depth: 0
+          persist-credentials: false
       - name: Publish the verified index
         env:
           GH_TOKEN: ${{ github.token }}
@@ -140,9 +151,10 @@ jobs:
         run: |
           tags=("$VERSION")
           if [[ $GITHUB_EVENT_NAME == push ]]; then
-            head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
-            if [[ $head != "$GITHUB_SHA" ]]; then
-              echo 'A newer commit is on main; skipping develop.'
+            # Markdown-only pushes do not start a replacement build.
+            if ! git -C main merge-base --is-ancestor "$GITHUB_SHA" HEAD ||
+               ! git -C main diff --quiet "$GITHUB_SHA" HEAD -- . ':(exclude,glob)**/*.md'; then
+              echo 'The build no longer matches main; skipping develop.'
               exit 0
             fi
           else
