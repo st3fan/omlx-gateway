@@ -36,7 +36,9 @@ Write one stdout line per request, including rejections, when headers are ready.
 
 Build a single native executable for each target. Distribute the gateway as a multi-platform Docker image at `ghcr.io/st3fan/omlx-gateway` in GitHub Container Registry (GHCR). Support both `linux/amd64` and `linux/arm64` so Docker can select the native build on Intel, AMD, and Apple Silicon hosts.
 
-Build the locked release binary on each native runner and copy it into a non-root distroless runtime with CA certificates. Combine the two tested images into one OCI index. Only the publishing job can write packages. It publishes `develop` for the current `main` commit or both `X.Y.Z` and `latest` for a published stable GitHub Release. A leading `v` is optional on the release tag.
+Build the locked release binary on each native runner and copy it into a non-root distroless runtime with CA certificates. Combine the two tested images into one OCI index. Only the publishing job can write packages.
+
+Publish `develop` for tested changes on `main`. Markdown-only pushes neither republish `develop` nor block a build already in progress. Publishing a stable GitHub Release triggers a build for both `X.Y.Z` and `latest`. A leading `v` is optional on the release tag.
 
 ## Hosting and deployment
 
@@ -50,7 +52,9 @@ The default suite must run offline, even when live credentials are present. Live
 
 ### Local development and CI
 
-Every pull request, push to `main` and published stable release runs `cargo fmt --check`, `cargo fetch --locked`, `cargo clippy --frozen --all-targets -- -D warnings`, `cargo build --frozen` and `cargo test --frozen`. After fetching dependencies, the Rust checks need no external services, models or credentials. Use synthetic data to test the [gateway contract](OBJECTIVE.md) at two levels:
+CI runs on pull requests and pushes to `main` unless every changed path ends in `.md`. This applies at any directory depth. Adding a non-Markdown file to a documentation PR triggers the full workflow. Published stable releases always run CI.
+
+Each run checks `cargo fmt --check`, `cargo fetch --locked`, `cargo clippy --frozen --all-targets -- -D warnings`, `cargo build --frozen` and `cargo test --frozen`. After fetching dependencies, the Rust checks need no external services, models or credentials. Use synthetic data to test the [gateway contract](OBJECTIVE.md) at two levels:
 
 - Check configuration, key validation and catalog merging. Preserve chat model IDs and aliases, exclude non-chat models, and reject unknown or ambiguous IDs. Check that a duplicate disappears from the catalog without affecting unrelated models.
 - Run integration tests with one, two and three local mock oMLX servers. Verify that `GET /v1/models` preserves numeric order when servers reply out of order and each completion request reaches only the selected server and route. Check raw prompts, generated text and generation settings byte for byte. Assert that the gateway never forwards requests it rejects.
