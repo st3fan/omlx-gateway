@@ -2,7 +2,6 @@ mod catalog;
 mod translate;
 
 use std::{
-    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -20,7 +19,6 @@ use axum::{
     routing::{get, post},
 };
 use catalog::Backend;
-use futures_util::future::try_join_all;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
@@ -39,8 +37,14 @@ struct Gateway {
     key: String,
     client: Client,
     backends: Vec<Backend>,
-    models: Bytes,
-    routes: HashMap<String, catalog::Route>,
+}
+
+impl Gateway {
+    async fn snapshot(&self) -> Result<catalog::Snapshot, Response> {
+        catalog::discover(&self.client, &self.backends)
+            .await
+            .map_err(|_| error(StatusCode::BAD_GATEWAY, "Model catalog unavailable"))
+    }
 }
 
 pub async fn gateway(
@@ -87,21 +91,12 @@ pub async fn gateway(
         .read_timeout(Duration::from_secs(120))
         .build()
         .map_err(|_| "cannot initialize HTTP client")?;
-    // Keep catalog indices aligned with the backends even when discovery finishes out of order.
-    let catalogs = try_join_all((1..).zip(&backends).map(async |(number, backend)| {
-        backend
-            .discover(&client)
-            .await
-            .map_err(|error| format!("omlx{number}: {error}"))
-    }))
-    .await?;
-    let (models, routes, summary) = catalog::merge(catalogs, &backends);
+    let snapshot = catalog::discover(&client, &backends).await?;
+    let summary = catalog::startup_summary(&backends, &snapshot);
     let state = Arc::new(Gateway {
         key: key.into(),
         client,
         backends,
-        models,
-        routes,
     });
     let app = Router::new()
         .route("/v1/models", get(models_list).head(method_denied))
@@ -136,8 +131,10 @@ async fn authenticate(State(gateway): State<Arc<Gateway>>, req: Request, next: N
     next.run(req).await
 }
 
-async fn models_list(State(gateway): State<Arc<Gateway>>) -> impl IntoResponse {
-    ([(CONTENT_TYPE, "application/json")], gateway.models.clone())
+async fn models_list(
+    State(gateway): State<Arc<Gateway>>,
+) -> Result<Json<catalog::Catalog>, Response> {
+    Ok(Json(gateway.snapshot().await?.models))
 }
 
 fn parse_object<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Option<T> {
@@ -167,7 +164,11 @@ async fn complete(
         };
         return error(StatusCode::BAD_REQUEST, message);
     };
-    let Some(route) = gateway.routes.get(&model) else {
+    let snapshot = match gateway.snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(response) => return response,
+    };
+    let Some(route) = snapshot.into_route(&model) else {
         return error(StatusCode::NOT_FOUND, "Unknown or ambiguous model");
     };
     let backend = &gateway.backends[route.index];

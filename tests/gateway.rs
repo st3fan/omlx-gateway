@@ -14,7 +14,7 @@ use common::serve;
 use omlx_gateway::{Upstream, gateway};
 use reqwest::Client;
 use serde_json::{Value, json};
-use tokio::sync::{Barrier, Notify, mpsc};
+use tokio::sync::{Barrier, Notify, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
 const KEY: &str = "client-secret";
@@ -135,9 +135,32 @@ fn mock_completion(
     }
 }
 
+struct Mock {
+    upstream: Upstream,
+    catalog: watch::Sender<(StatusCode, Value)>,
+    discovery: mpsc::UnboundedReceiver<HeaderMap>,
+}
+
+impl Mock {
+    fn set_models(&self, models: Vec<Value>) {
+        self.catalog
+            .send_replace((StatusCode::OK, json!({"object":"list","data":models})));
+    }
+
+    fn assert_discovery(&mut self) {
+        let headers = self.discovery.try_recv().unwrap();
+        assert_eq!(
+            headers["authorization"],
+            format!("Bearer {}", self.upstream.key)
+        );
+        assert!(self.discovery.try_recv().is_err());
+    }
+}
+
 struct Fixture {
     client: Client,
     base: String,
+    servers: [Mock; 2],
     calls: mpsc::UnboundedReceiver<Call>,
     finish: Arc<Notify>,
 }
@@ -147,9 +170,9 @@ impl Fixture {
         host: Ipv4Addr,
         tx: mpsc::UnboundedSender<Call>,
         finish: Arc<Notify>,
-    ) -> [(String, String); 2] {
+    ) -> [Mock; 2] {
         let mut servers = Vec::new();
-        for (server, key, models) in [
+        for (number, key, models) in [
             (
                 1,
                 FIRST,
@@ -174,19 +197,15 @@ impl Fixture {
                 ],
             ),
         ] {
-            let discovery = tx.clone();
+            let (discovery_tx, discovery) = mpsc::unbounded_channel();
+            let (catalog, response) =
+                watch::channel((StatusCode::OK, json!({"object":"list","data":models})));
             let completions = tx.clone();
             let gate = finish.clone();
-            let list = get(move |headers: HeaderMap, uri: Uri| async move {
-                discovery
-                    .send(Call {
-                        server,
-                        headers,
-                        uri,
-                        body: Bytes::new(),
-                    })
-                    .unwrap();
-                Json(json!({"object":"list","data":models}))
+            let list = get(move |headers: HeaderMap| async move {
+                discovery_tx.send(headers).unwrap();
+                let (status, body) = response.borrow().clone();
+                (status, Json(body))
             });
             let complete = post(
                 move |headers: HeaderMap, uri: Uri, body: Bytes| async move {
@@ -194,7 +213,7 @@ impl Fixture {
                     let text = uri.path() == "/v1/completions";
                     completions
                         .send(Call {
-                            server,
+                            server: number,
                             headers,
                             uri,
                             body,
@@ -207,9 +226,13 @@ impl Fixture {
                 .route("/v1/models", list)
                 .route("/v1/chat/completions", complete.clone())
                 .route("/v1/completions", complete);
-            servers.push((common::serve_on(app, host).await, key.to_owned()));
+            servers.push(Mock {
+                upstream: server(common::serve_on(app, host).await, key),
+                catalog,
+                discovery,
+            });
         }
-        servers.try_into().unwrap()
+        servers.try_into().unwrap_or_else(|_| unreachable!())
     }
 
     async fn new() -> Self {
@@ -217,33 +240,17 @@ impl Fixture {
     }
 
     async fn with_prefixes(prefixes: [Option<&str>; 2]) -> Self {
-        let (tx, mut calls) = mpsc::unbounded_channel();
+        let (tx, calls) = mpsc::unbounded_channel();
         let finish = Arc::new(Notify::new());
-        let servers = Self::mocks(Ipv4Addr::LOCALHOST, tx, finish.clone()).await;
-        let upstreams = servers
-            .into_iter()
-            .zip(prefixes)
-            .map(|((endpoint, key), prefix)| Upstream {
-                endpoint,
-                key,
-                prefix: prefix.map(str::to_owned),
-            });
+        let mut servers = Self::mocks(Ipv4Addr::LOCALHOST, tx, finish.clone()).await;
+        let upstreams = servers.iter().zip(prefixes).map(|(mock, prefix)| Upstream {
+            prefix: prefix.map(str::to_owned),
+            ..mock.upstream.clone()
+        });
         let (app, _) = gateway(KEY, upstreams).await.unwrap();
-        let mut seen = Vec::new();
-        for _ in 0..2 {
-            let call = calls.try_recv().unwrap();
-            seen.push(call.server);
-            assert_eq!(
-                call.headers["authorization"],
-                if call.server == 1 {
-                    "Bearer first-secret"
-                } else {
-                    "Bearer second-secret"
-                }
-            );
+        for mock in &mut servers {
+            mock.assert_discovery();
         }
-        seen.sort();
-        assert_eq!(seen, [1, 2]);
         let client = Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(5))
@@ -252,9 +259,16 @@ impl Fixture {
         Self {
             client,
             base: serve(app).await,
+            servers,
             calls,
             finish,
         }
+    }
+
+    fn models(&self) -> reqwest::RequestBuilder {
+        self.client
+            .get(format!("{}/v1/models", self.base))
+            .bearer_auth(KEY)
     }
 
     fn chat(&self) -> reqwest::RequestBuilder {
@@ -297,9 +311,11 @@ async fn docker_smoke() {
         "--format",
         "{{(index .IPAM.Config 0).Gateway}}",
     ]);
-    let (tx, mut calls) = mpsc::unbounded_channel();
-    let [(one, _), (two, _)] =
-        Fixture::mocks(bridge.parse().unwrap(), tx, Arc::new(Notify::new())).await;
+    let (tx, _calls) = mpsc::unbounded_channel();
+    let mut servers = Fixture::mocks(bridge.parse().unwrap(), tx, Arc::new(Notify::new())).await;
+    let [one, two] = servers
+        .each_ref()
+        .map(|mock| mock.upstream.endpoint.clone());
     let container = Container(docker(&[
         "run",
         "--pull=never",
@@ -341,6 +357,9 @@ async fn docker_smoke() {
     })
     .await
     .expect("container did not start");
+    for mock in &mut servers {
+        mock.assert_discovery();
+    }
     let listing: Value = client
         .get(&url)
         .bearer_auth(KEY)
@@ -365,10 +384,8 @@ async fn docker_smoke() {
             model("org/shared", "vlm")
         ])
     );
-    for _ in 0..2 {
-        let call = calls.try_recv().unwrap();
-        let key = if call.server == 1 { FIRST } else { SECOND };
-        assert_eq!(call.headers["authorization"], format!("Bearer {key}"));
+    for mock in &mut servers {
+        mock.assert_discovery();
     }
     let logs = docker(&["logs", &container.0]);
     assert!(logs.starts_with(concat!("oMLX Gateway v", env!("CARGO_PKG_VERSION"))));
@@ -391,16 +408,7 @@ async fn catalog_and_sdk_completions() {
     let models = sdk.models().list().await.unwrap();
     let ids: Vec<_> = models.data.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, ["small", "alias\nquoted\"", "big"]);
-    let actual: Value = f
-        .client
-        .get(format!("{}/v1/models", f.base))
-        .bearer_auth(KEY)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let actual: Value = f.models().send().await.unwrap().json().await.unwrap();
     assert_eq!(
         actual,
         json!({"object":"list","data":[model("small","llm"),model("alias\nquoted\"","vlm"),model("big","vlm")]})
@@ -425,6 +433,87 @@ async fn catalog_and_sdk_completions() {
     assert_eq!(result.choices[0].text, "  resolved\nπ");
     assert_eq!(f.calls.try_recv().unwrap().uri, "/v1/completions");
     assert!(f.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn live_catalog_updates_list_and_metadata() {
+    let mut f = Fixture::with_prefixes([Some("Mac"), None]).await;
+    f.servers[1].set_models(vec![]);
+    for (alias, limit) in [("old", 4096), ("new", 32768)] {
+        let mut entry = model("small", "llm");
+        entry["max_model_len"] = json!(limit);
+        f.servers[0].set_models(vec![entry.clone(), model(alias, "llm")]);
+        let listing: Value = f.models().send().await.unwrap().json().await.unwrap();
+        entry["id"] = json!("Mac/small");
+        assert_eq!(
+            listing["data"],
+            json!([entry, model(&format!("Mac/{alias}"), "llm")])
+        );
+        for mock in &mut f.servers {
+            mock.assert_discovery();
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_catalog_routes_without_listing() {
+    let mut f = Fixture::new().await;
+    f.servers[0].set_models(vec![model("new", "llm")]);
+    let chat = json!({"model":"new"});
+    let text = json!({"model":"new", "prompt":"Hi"});
+    assert_eq!(f.chat().json(&chat).send().await.unwrap().status(), 200);
+    assert_eq!(f.calls.try_recv().unwrap().server, 1);
+    for mock in &mut f.servers {
+        mock.assert_discovery();
+    }
+
+    f.servers[0].set_models(vec![]);
+    f.servers[1].set_models(vec![model("new", "vlm")]);
+    assert_eq!(f.text().json(&text).send().await.unwrap().status(), 200);
+    assert_eq!(f.calls.try_recv().unwrap().server, 2);
+    for mock in &mut f.servers {
+        mock.assert_discovery();
+    }
+
+    f.servers[0].set_models(vec![model("new", "embedding")]);
+    assert_eq!(f.text().json(&text).send().await.unwrap().status(), 404);
+    let listing: Value = f.models().send().await.unwrap().json().await.unwrap();
+    assert_eq!(listing["data"], json!([]));
+    assert!(f.calls.try_recv().is_err());
+
+    f.servers[0].set_models(vec![]);
+    assert_eq!(f.chat().json(&chat).send().await.unwrap().status(), 200);
+    assert_eq!(f.calls.try_recv().unwrap().server, 2);
+    f.servers[1].set_models(vec![]);
+    assert_eq!(f.chat().json(&chat).send().await.unwrap().status(), 404);
+    assert!(f.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn live_catalog_failure_and_recovery() {
+    let mut f = Fixture::new().await;
+    let chat = json!({"model":"small"});
+    for status in [StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK] {
+        f.servers[1]
+            .catalog
+            .send_replace((status, json!({"error":"private-error"})));
+        for request in [
+            f.models(),
+            f.chat().json(&chat),
+            f.text().json(&json!({"model":"small","prompt":"Hi"})),
+        ] {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), 502);
+            let body = response.text().await.unwrap();
+            for private in ["private-error", "omlx2", "127.0.0.1", FIRST, SECOND] {
+                assert!(!body.contains(private));
+            }
+        }
+        assert!(f.calls.try_recv().is_err());
+        f.servers[1].set_models(vec![]);
+        assert_eq!(f.chat().json(&chat).send().await.unwrap().status(), 200);
+        assert_eq!(f.calls.try_recv().unwrap().server, 1);
+    }
 }
 
 #[tokio::test]
@@ -473,16 +562,7 @@ async fn prefixed_models_route_by_exact_public_id() {
 #[tokio::test]
 async fn mixed_catalog_rejects_literal_collisions_and_preserves_unprefixed_ids() {
     let mut f = Fixture::with_prefixes([Some("collision"), None]).await;
-    let listing: Value = f
-        .client
-        .get(format!("{}/v1/models", f.base))
-        .bearer_auth(KEY)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let listing: Value = f.models().send().await.unwrap().json().await.unwrap();
     assert_eq!(
         listing["data"],
         json!([
@@ -796,6 +876,14 @@ async fn streams_before_upstream_finishes() {
             bytes.extend_from_slice(&response.chunk().await.unwrap().unwrap());
         }
         assert_eq!(bytes, first.as_bytes());
+        f.servers[1].set_models(vec![]);
+        let next = f
+            .chat()
+            .json(&json!({"model":requested}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(next.status(), 404);
         f.finish.notify_one();
         assert_eq!(
             response.text().await.unwrap(),
@@ -849,6 +937,14 @@ async fn rejects_before_forwarding() {
     ] {
         assert_eq!(f.chat().body(body).send().await.unwrap().status(), 400);
     }
+    let body = format!(
+        r#"{{"model":"small","extra":"{}"}}"#,
+        "x".repeat(4 * 1024 * 1024)
+    );
+    assert_eq!(f.chat().body(body).send().await.unwrap().status(), 413);
+    for mock in &mut f.servers {
+        assert!(mock.discovery.try_recv().is_err());
+    }
     for model in ["shared", "mixed", "embed", "missing", "Small"] {
         assert_eq!(
             f.chat()
@@ -860,11 +956,6 @@ async fn rejects_before_forwarding() {
             404
         );
     }
-    let body = format!(
-        r#"{{"model":"small","extra":"{}"}}"#,
-        "x".repeat(4 * 1024 * 1024)
-    );
-    assert_eq!(f.chat().body(body).send().await.unwrap().status(), 413);
     assert!(f.calls.try_recv().is_err());
 }
 
@@ -890,6 +981,11 @@ async fn text_completions_reject_unsupported_requests_before_forwarding() {
             "{body}"
         );
     }
+    let body = json!({"model":"small","prompt":"x".repeat(4 * 1024 * 1024)});
+    assert_eq!(f.text().json(&body).send().await.unwrap().status(), 413);
+    for mock in &mut f.servers {
+        assert!(mock.discovery.try_recv().is_err());
+    }
     for model in ["shared", "mixed", "embed", "missing"] {
         let response = f
             .text()
@@ -899,8 +995,6 @@ async fn text_completions_reject_unsupported_requests_before_forwarding() {
             .unwrap();
         assert_eq!(response.status(), 404);
     }
-    let body = json!({"model":"small","prompt":"x".repeat(4 * 1024 * 1024)});
-    assert_eq!(f.text().json(&body).send().await.unwrap().status(), 413);
     assert!(f.calls.try_recv().is_err());
 }
 
@@ -987,9 +1081,9 @@ async fn routes_by_server_number_not_discovery_order() {
 #[tokio::test]
 async fn startup_summary_lists_only_public_routes_and_masks_keys() {
     let (tx, _calls) = mpsc::unbounded_channel();
-    let [(one, _), (two, _)] =
-        Fixture::mocks(Ipv4Addr::LOCALHOST, tx, Arc::new(Notify::new())).await;
-    let mut first = server(one, "private-7x");
+    let [one, two] = Fixture::mocks(Ipv4Addr::LOCALHOST, tx, Arc::new(Notify::new())).await;
+    let mut first = server(one.upstream.endpoint, "private-7x");
+    let two = two.upstream.endpoint;
     first.prefix = Some("Mac".into());
     let (_, summary) = gateway(KEY, [first, server(two.clone(), "xy"), server(two, "z")])
         .await
