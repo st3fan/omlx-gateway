@@ -33,8 +33,6 @@ export OMLX_GATEWAY_API_KEY='replace-with-your-gateway-key'
 opencode
 ```
 
-Open `/models` and search for a prefix like `MacBookPro` under **Local LLM**.
-
 ## Configuration
 
 The gateway is configured with environment variables. Replace the example URLs and keys, then run **one** of the commands below in the same shell.
@@ -124,4 +122,4 @@ See [image tags](TECHNOLOGY.md#packaging-and-distribution) and [testing](TECHNOL
 
 ## Disclaimer
 
-I wrote oMLX Gateway for my own setup using my [Agentic SDLC process](https://github.com/st3fan/sdlc-skill). I took great care to keep the quality high and follow best practices for coding, CI/CD and hosting.
+I wrote oMLX Gateway for my own setup using my [Agentic SDLC process](https://github.com/st3fan/sdlc-skill). I took great care to keep the quality high and follow best practices for coding, security, CI/CD and hosting.
