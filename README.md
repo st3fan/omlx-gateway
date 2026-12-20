@@ -75,7 +75,7 @@ cargo run --release --locked
 
 ## Running in Docker
 
-The examples pin `:0.2.0` for Linux AMD64 and ARM64. Use `:develop` to try the latest build from `main`.
+The examples pin `:0.3.0` for Linux AMD64 and ARM64. Use `:develop` to try the latest build from `main`.
 
 On Docker Desktop, use `host.docker.internal` instead of `127.0.0.1` for oMLX on the host Mac:
 
@@ -90,7 +90,7 @@ docker run --rm --read-only --cap-drop=ALL -p 127.0.0.1:8080:8080 \
   -e GATEWAY_API_KEY \
   -e OMLX1_ENDPOINT -e OMLX1_API_KEY -e OMLX1_PREFIX \
   -e OMLX2_ENDPOINT -e OMLX2_API_KEY -e OMLX2_PREFIX \
-  ghcr.io/st3fan/omlx-gateway:0.2.0
+  ghcr.io/st3fan/omlx-gateway:0.3.0
 ```
 
 ## Running from Docker Compose
@@ -100,7 +100,7 @@ Use the same exports as [Docker](#running-in-docker). Save this as `compose.yaml
 ```yaml
 services:
   gateway:
-    image: ghcr.io/st3fan/omlx-gateway:0.2.0
+    image: ghcr.io/st3fan/omlx-gateway:0.3.0
     read_only: true
     cap_drop: [ALL]
     ports:
@@ -124,7 +124,7 @@ See [image tags](TECHNOLOGY.md#packaging-and-distribution) and [testing](TECHNOL
 
 ## Text completions
 
-`POST /v1/completions` continues a single raw string. Use a [local build](#running-locally) or the `:develop` image from `main`. The `:0.2.0` image predates this endpoint.
+Starting with v0.3.0, `POST /v1/completions` continues a single raw string.
 
 Use the client variables [above](#configuring-opencode) and replace `MacBookPro/Qwen3-8B` with any ID from `GET /v1/models`. Both `llm` and `vlm` models accept text prompts. Read the generated text from `choices[0].text`:
 
