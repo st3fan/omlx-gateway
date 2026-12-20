@@ -59,7 +59,9 @@ export OMLX2_PREFIX=MacStudio
 
 Number servers from `1` without gaps. For one server, omit the `OMLX2_` variables. For more, repeat the pattern and pass the additional variables to Docker or Compose.
 
-If both servers offer `Qwen3-8B`, the example gives you `MacBookPro/Qwen3-8B` and `MacStudio/Qwen3-8B`. The gateway excludes duplicate IDs. It must reach every server at startup. Restart after changing models, aliases or configuration.
+If both servers offer `Qwen3-8B`, the example gives you `MacBookPro/Qwen3-8B` and `MacStudio/Qwen3-8B`. The gateway excludes duplicate IDs.
+
+The gateway checks all servers in parallel at startup and for each model list or completion request. Model and alias changes take effect on the next request. Restart only after changing environment variables. If any server fails discovery, the gateway refuses to start or returns `502` for that request.
 
 **Redact startup logs before sharing.** They list model IDs, server hostnames and the last two characters of each upstream key. Keys of two characters or fewer stay fully masked.
 
@@ -73,7 +75,7 @@ cargo run --release --locked
 
 ## Running in Docker
 
-The examples pin `:0.3.0` for Linux AMD64 and ARM64. Use `:develop` to try the latest build from `main`.
+The examples pin `:0.3.0` for Linux AMD64 and ARM64. That release still requires a restart after model changes. Use `:develop` for live discovery from `main`.
 
 On Docker Desktop, use `host.docker.internal` instead of `127.0.0.1` for oMLX on the host Mac:
 

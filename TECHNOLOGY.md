@@ -22,7 +22,9 @@ Keep `openai-protocol` out of the runtime unless a specific validation requireme
 
 Use one independent gateway key and one or more oMLX origins. At startup, read `OMLX<N>_ENDPOINT` and `OMLX<N>_API_KEY` pairs and optional `OMLX<N>_PREFIX` labels from the environment. Require consecutive numbers from 1 without leading zeros. Validate all settings before sending requests. Report configuration errors by variable name without including values.
 
-Discover all catalogs concurrently with a 15-second timeout per server. Merge in numeric server order regardless of response order. Require every catalog before serving, since a missing catalog could hide a duplicate ID. The catalog stays fixed until restart. Limit each catalog and each inference request to 4 MiB. Use a 10-second connection timeout and a 120-second upstream read timeout, without redirects, retries or failover.
+Discover all catalogs at startup and again for each model list or completion request after authentication and request validation. Fetch once per server in parallel with a 15-second timeout per server. Merge in numeric server order regardless of response order. Use the snapshot only for that request. A completion needs no prior list call and keeps its selected route for the entire response.
+
+Require every catalog because a missing one could hide a duplicate ID. If discovery fails, abort startup or return a generic 502 without forwarding inference. Never use a stale or partial catalog. Limit each catalog and each inference request to 4 MiB. Use a 10-second connection timeout and a 120-second upstream read timeout, without redirects, retries or failover.
 
 ### Startup and request logging
 
@@ -63,6 +65,7 @@ Use `async-openai` as a test-only client to check standard OpenAI compatibility.
 
 Use the mock servers to exercise cases that are hard to reproduce safely on live hardware:
 
+- Change models, aliases and metadata between requests without restarting. Check direct routing, new collisions, discovery failures and recovery. Remove a model during an open stream and verify that only new requests reject it.
 - Capture binary startup with synthetic hosts and keys. Check that the summary appears once on success and never on failure. Verify each hostname and masked suffix, including full masking for short keys. Keep real hostnames and key hints out of test reports and CI artifacts.
 - Check every public route with valid, missing, invalid and duplicate bearer headers. Keep client keys separate from upstream credentials. Verify that errors, request logs and HTTP responses reveal neither credentials nor upstream addresses, including the startup hints. When multiple keys are supported, verify that revoking one leaves another working.
 - Check internal `GET /healthz` and deny unlisted routes and methods. Test timeouts, unavailable servers, malformed upstream responses, and client disconnects without disrupting a real server.

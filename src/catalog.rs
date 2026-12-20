@@ -1,6 +1,7 @@
 use std::{collections::HashMap, fmt::Write, time::Duration};
 
-use axum::body::{Body, Bytes, to_bytes};
+use axum::body::{Body, to_bytes};
+use futures_util::future::try_join_all;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -30,7 +31,7 @@ impl Backend {
         })
     }
 
-    pub async fn discover(&self, client: &Client) -> Result<Catalog, &'static str> {
+    async fn discover(&self, client: &Client) -> Result<Catalog, &'static str> {
         let mut url = self.origin.clone();
         url.set_path("/v1/models");
         let response = client
@@ -73,10 +74,28 @@ pub struct Route {
     pub original: Option<String>,
 }
 
-pub fn merge(
-    catalogs: Vec<Catalog>,
-    backends: &[Backend],
-) -> (Bytes, HashMap<String, Route>, String) {
+pub struct Snapshot {
+    pub models: Catalog,
+    routes: HashMap<String, Route>,
+    ambiguous: usize,
+}
+
+impl Snapshot {
+    pub fn into_route(mut self, id: &str) -> Option<Route> {
+        self.routes.remove(id)
+    }
+}
+
+pub async fn discover(client: &Client, backends: &[Backend]) -> Result<Snapshot, String> {
+    // Keep catalog indices aligned with the backends even when discovery finishes out of order.
+    let catalogs = try_join_all((1..).zip(backends).map(async |(number, backend)| {
+        backend
+            .discover(client)
+            .await
+            .map_err(|error| format!("omlx{number}: {error}"))
+    }))
+    .await?;
+
     let mut counts = HashMap::new();
     let mut routes = HashMap::new();
     let mut data = Vec::new();
@@ -98,24 +117,22 @@ pub fn merge(
         }
     }
     data.retain(|model| routes.contains_key(&model.id));
-    let ambiguous = counts.values().filter(|&&count| count > 1).count();
-    let mut ids = vec![Vec::new(); backends.len()];
-    for model in &data {
-        ids[routes[&model.id].index].push(model.id.as_str());
-    }
-    let summary = startup_summary(backends, ids, ambiguous);
-    let catalog = Catalog {
-        object: "list".into(),
-        data,
-    };
-    (
-        serde_json::to_vec(&catalog).unwrap().into(),
+    Ok(Snapshot {
+        models: Catalog {
+            object: "list".into(),
+            data,
+        },
         routes,
-        summary,
-    )
+        ambiguous: counts.values().filter(|&&count| count > 1).count(),
+    })
 }
 
-fn startup_summary(backends: &[Backend], ids: Vec<Vec<&str>>, ambiguous: usize) -> String {
+pub fn startup_summary(backends: &[Backend], snapshot: &Snapshot) -> String {
+    let mut ids = vec![Vec::new(); backends.len()];
+    for model in &snapshot.models.data {
+        ids[snapshot.routes[&model.id].index].push(model.id.as_str());
+    }
+    let ambiguous = snapshot.ambiguous;
     let mut out = format!("oMLX Gateway v{}\n", env!("CARGO_PKG_VERSION"));
     let mut total = 0;
     for (index, (server, models)) in backends.iter().zip(ids).enumerate() {
