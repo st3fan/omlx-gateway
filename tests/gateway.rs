@@ -22,6 +22,14 @@ const FIRST: &str = "first-secret";
 const SECOND: &str = "second-secret";
 const TOOL_DELTA: &str = r#""choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"model\":\"resolved\"}"}}]}}]"#;
 const DONE: &str = "data: [DONE]\n\n";
+const TEXT_REPLY: &str = r#"  {"id":"cmpl-1","created":17,"object":"text_completion", "model":"resolved", "choices":[{"index":0,"text":"  resolved\nπ","finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":3,"total_tokens":7}}"#;
+const TEXT_EVENT: &str =
+    r#"data: {"model":"resolved","choices":[{"text":" resolved\nπ","finish_reason":null}]}"#;
+const TEXT_END: &str = r#"data: {"model":"resolved","choices":[{"text":"","finish_reason":"stop"}]}
+
+data: {"usage":{}}
+
+"#;
 const TOOL_REPLY: &str = r#"{ "choices": [{"message":{"role":"assistant","tool_calls":[{"type":"function","id":"abc","function":{"name":"time","arguments":"{}"}}]}}] }"#;
 const ALIAS_REPLY: &str = r#"{ "id":"resolved", "model" : "resolved", "choices":[{"message":{"content":"resolved","model":"resolved"}}] }"#;
 
@@ -45,20 +53,33 @@ struct Call {
     body: Bytes,
 }
 
-fn mock_chat(request: Value, key: &'static str, gate: Arc<Notify>) -> axum::response::Response {
+fn mock_completion(
+    request: Value,
+    key: &'static str,
+    gate: Arc<Notify>,
+    text: bool,
+) -> axum::response::Response {
     if request["stream"] == true {
         let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(1);
         tokio::spawn(async move {
-            tx.send(Ok(": keepalive\r\n\r\ndata: {\"mo".into()))
-                .await
-                .unwrap();
-            tx.send(Ok(
-                "del\":\"resolved\",\r\ndata: \"delta\":{\"model\":\"resolved\"}}\r\n\r\n".into(),
-            ))
-            .await
-            .unwrap();
+            let first = if text {
+                format!("{TEXT_EVENT}\n\n")
+            } else {
+                ": keepalive\r\n\r\ndata: {\"model\":\"resolved\",\r\ndata: \"delta\":{\"model\":\"resolved\"}}\r\n\r\n".into()
+            };
+            let (start, end) = first.split_at(first.find("model").unwrap() + 2);
+            tx.send(Ok(start.into())).await.unwrap();
+            tx.send(Ok(end.into())).await.unwrap();
+            if request["test"] == "cancel" {
+                tx.closed().await;
+                gate.notify_one();
+                return;
+            }
             gate.notified().await;
             let bad_event = match request["test"].as_str() {
+                Some("late-error") => {
+                    Some("data: {\"error\":{\"message\":\"private-error\"}}\n\n".into())
+                }
                 Some("broken") => Some("data: {\"model\":\"private\"\n\n".to_owned()),
                 Some("null") => Some("data: {\"model\":null}\n\n".to_owned()),
                 Some("truncated") => Some("data: {\"model\":\"private\"}".to_owned()),
@@ -70,6 +91,10 @@ fn mock_chat(request: Value, key: &'static str, gate: Arc<Notify>) -> axum::resp
             };
             if let Some(event) = bad_event {
                 tx.send(Ok(event)).await.unwrap();
+                return;
+            }
+            if text {
+                tx.send(Ok(format!("{TEXT_END}{DONE}"))).await.unwrap();
                 return;
             }
             tx.send(Ok(format!(
@@ -91,6 +116,7 @@ fn mock_chat(request: Value, key: &'static str, gate: Arc<Notify>) -> axum::resp
             .into_response();
     }
     match request["test"].as_str() {
+        Some("late-error") => ([("content-type", "application/json")], r#"  {"error":{"message":"private-error"}}"#).into_response(),
         Some("alias") => ([("content-type", "application/json")], ALIAS_REPLY).into_response(),
         Some("broken") => ([("content-type", "application/json")], r#"{"model":"private","model":"other"}"#).into_response(),
         Some("oversized") => Json(json!({"model":"private","content":"x".repeat(4 * 1024 * 1024)})).into_response(),
@@ -101,6 +127,7 @@ fn mock_chat(request: Value, key: &'static str, gate: Arc<Notify>) -> axum::resp
         Some("tool") => (
             [("content-type", "application/json"), ("x-private", key)], TOOL_REPLY
         ).into_response(),
+        _ if text => ([("content-type", "application/json")], TEXT_REPLY).into_response(),
         _ => Json(json!({
             "id": "chatcmpl-1", "model": request["model"], "object": "chat.completion", "created": 17,
             "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}]
@@ -148,7 +175,7 @@ impl Fixture {
             ),
         ] {
             let discovery = tx.clone();
-            let chats = tx.clone();
+            let completions = tx.clone();
             let gate = finish.clone();
             let list = get(move |headers: HeaderMap, uri: Uri| async move {
                 discovery
@@ -161,10 +188,11 @@ impl Fixture {
                     .unwrap();
                 Json(json!({"object":"list","data":models}))
             });
-            let chat = post(
+            let complete = post(
                 move |headers: HeaderMap, uri: Uri, body: Bytes| async move {
                     let request: Value = serde_json::from_slice(&body).unwrap_or_default();
-                    chats
+                    let text = uri.path() == "/v1/completions";
+                    completions
                         .send(Call {
                             server,
                             headers,
@@ -172,12 +200,13 @@ impl Fixture {
                             body,
                         })
                         .unwrap();
-                    mock_chat(request, key, gate)
+                    mock_completion(request, key, gate, text)
                 },
             );
             let app = Router::new()
                 .route("/v1/models", list)
-                .route("/v1/chat/completions", chat);
+                .route("/v1/chat/completions", complete.clone())
+                .route("/v1/completions", complete);
             servers.push((common::serve_on(app, host).await, key.to_owned()));
         }
         servers.try_into().unwrap()
@@ -231,6 +260,12 @@ impl Fixture {
     fn chat(&self) -> reqwest::RequestBuilder {
         self.client
             .post(format!("{}/v1/chat/completions", self.base))
+            .bearer_auth(KEY)
+    }
+
+    fn text(&self) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}/v1/completions", self.base))
             .bearer_auth(KEY)
     }
 }
@@ -347,7 +382,7 @@ async fn docker_smoke() {
 }
 
 #[tokio::test]
-async fn catalog_and_sdk_chat() {
+async fn catalog_and_sdk_completions() {
     let mut f = Fixture::new().await;
     let config = OpenAIConfig::new()
         .with_api_base(format!("{}/v1", f.base))
@@ -385,6 +420,10 @@ async fn catalog_and_sdk_chat() {
         assert_eq!(call.server, server);
         assert_eq!(call.headers["authorization"], auth);
     }
+    let request = serde_json::from_value(json!({"model":"small","prompt":"Hello"})).unwrap();
+    let result = sdk.completions().create(request).await.unwrap();
+    assert_eq!(result.choices[0].text, "  resolved\nπ");
+    assert_eq!(f.calls.try_recv().unwrap().uri, "/v1/completions");
     assert!(f.calls.try_recv().is_err());
 }
 
@@ -544,6 +583,96 @@ async fn invalid_prefixed_completions_fail_closed() {
 }
 
 #[tokio::test]
+async fn text_completions_preserve_prompts_and_translate_only_the_model() {
+    let mut f = Fixture::with_prefixes([None, Some("Studio")]).await;
+    let raw = r#" {"model":"Studio/org/shared", "prompt":"<before>  π\nStudio/org/shared<after>\t<middle>", "temperature":0.20,"top_p":0.9,"max_tokens":19,"stop":["\n","Studio/org/shared"],"stream":false} "#;
+    let response = f.text().body(raw).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(
+        response.text().await.unwrap(),
+        TEXT_REPLY.replacen("resolved", "Studio/org/shared", 1)
+    );
+    let call = f.calls.try_recv().unwrap();
+    assert_eq!(call.server, 2);
+    assert_eq!(call.uri, "/v1/completions");
+    assert_eq!(call.headers["authorization"], "Bearer second-secret");
+    assert_eq!(
+        call.body,
+        raw.replacen("Studio/org/shared", "org/shared", 1)
+    );
+    assert!(f.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn text_completions_stream_and_cancel() {
+    for (prefix, id, returned) in [
+        (None, "small", "resolved"),
+        (None, "big", "resolved"),
+        (Some("Mac"), "Mac/small", "Mac/small"),
+    ] {
+        let f = Fixture::with_prefixes([prefix, None]).await;
+        let mut response = f
+            .text()
+            .json(&json!({"model":id,"prompt":"Hello", "stream":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        let first = format!("{TEXT_EVENT}\n\n").replacen("resolved", returned, 1);
+        let mut bytes = Vec::new();
+        while bytes.len() < first.len() {
+            bytes.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+        }
+        assert_eq!(bytes, first.as_bytes());
+        f.finish.notify_one();
+        assert_eq!(
+            response.text().await.unwrap(),
+            format!("{TEXT_END}{DONE}").replacen("resolved", returned, 1)
+        );
+
+        let mut cancelled = f
+            .text()
+            .json(&json!({"model":id,"prompt":"Hello", "stream":true,"test":"cancel"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(cancelled.chunk().await.unwrap().is_some());
+        drop(cancelled);
+        tokio::time::timeout(Duration::from_secs(3), f.finish.notified())
+            .await
+            .expect("upstream stream still open after client disconnect");
+    }
+}
+
+#[tokio::test]
+async fn text_completions_hide_upstream_errors() {
+    let f = Fixture::with_prefixes([None, Some("Studio")]).await;
+    for id in ["small", "Studio/org/shared"] {
+        for case in ["failure", "redirect", "late-error", "oversized"] {
+            let response = f
+                .text()
+                .json(&json!({"model":id,"prompt":"Hello","test":case}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 502);
+            assert!(!response.headers().contains_key("x-private"));
+            assert!(!response.text().await.unwrap().contains("private"));
+        }
+        let mut response = f
+            .text()
+            .json(&json!({"model":id,"prompt":"Hello","stream":true,"test":"late-error"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.chunk().await.unwrap().is_some());
+        f.finish.notify_one();
+        assert!(!response.bytes().await.unwrap_err().is_timeout());
+    }
+}
+
+#[tokio::test]
 async fn raw_routing_and_errors() {
     let mut f = Fixture::new().await;
     let raw = r#" { "model":"alias\nquoted\"", "messages":[{"role":"tool","tool_call_id":"abc","content":"private-payload"}], "chat_template_kwargs":{"model":"nested"}, "test":"tool" } "#;
@@ -592,6 +721,22 @@ async fn raw_routing_and_errors() {
         .await
         .unwrap();
     assert_eq!(unknown.status(), 404);
+    let raw = r#" { "prompt": "private-prompt", "model":"small" } "#;
+    let response = f
+        .text()
+        .query(&[("private-query", 1)])
+        .header("x-private", "private-header")
+        .body(raw)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.text().await.unwrap(), TEXT_REPLY);
+    let call = f.calls.try_recv().unwrap();
+    assert_eq!(call.server, 1);
+    assert_eq!(call.uri, "/v1/completions");
+    assert!(!call.headers.contains_key("x-private"));
+    assert_eq!(call.headers["authorization"], "Bearer first-secret");
+    assert_eq!(call.body, raw);
     assert!(f.calls.try_recv().is_err());
 }
 
@@ -611,6 +756,7 @@ fn stdout_contains_only_request_summaries() {
         "127.0.0.1",
         "http://",
         "nested",
+        "resolved",
     ] {
         assert!(!stdout.contains(secret));
     }
@@ -618,12 +764,14 @@ fn stdout_contains_only_request_summaries() {
         .lines()
         .filter(|line| line.contains("headers_ms="))
         .collect();
-    assert_eq!(lines.len(), 5);
+    assert_eq!(lines.len(), 6);
     assert!(lines[0].contains("POST /v1/chat/completions status=200 headers_ms="));
     assert!(lines[0].ends_with(r#"model="alias\nquoted\"" backend=omlx1"#));
     assert!(lines[1].ends_with("model=\"big\" backend=omlx2"));
     assert!(lines[3].contains("GET /v1/models status=401 headers_ms="));
     assert!(lines[4].contains("GET unmatched status=404 headers_ms="));
+    assert!(lines[5].contains("POST /v1/completions status=200 headers_ms="));
+    assert!(lines[5].ends_with("model=\"small\" backend=omlx1"));
 }
 
 #[tokio::test]
@@ -664,6 +812,9 @@ async fn rejects_before_forwarding() {
     for request in [
         f.client.get(format!("{}/v1/models", f.base)),
         f.client
+            .post(format!("{}/v1/completions", f.base))
+            .body(r#"{"model":"small","prompt":"Hi"}"#),
+        f.client
             .post(format!("{}/v1/chat/completions", f.base))
             .body(r#"{"model":"small"}"#),
     ] {
@@ -683,6 +834,7 @@ async fn rejects_before_forwarding() {
     for request in [
         f.client.head(&models),
         f.client.post(&models),
+        f.client.get(format!("{}/v1/completions", f.base)),
         f.client.get(format!("{}/v1/chat/completions", f.base)),
     ] {
         assert_eq!(request.bearer_auth(KEY).send().await.unwrap().status(), 405);
@@ -713,6 +865,42 @@ async fn rejects_before_forwarding() {
         "x".repeat(4 * 1024 * 1024)
     );
     assert_eq!(f.chat().body(body).send().await.unwrap().status(), 413);
+    assert!(f.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn text_completions_reject_unsupported_requests_before_forwarding() {
+    let mut f = Fixture::new().await;
+    for body in [
+        r#"{"model":"small"}"#,
+        r#"{"prompt":"Hi"}"#,
+        r#"{"model":"small","model":"small","prompt":"Hi"}"#,
+        r#"{"model":"small","prompt":"a","pr\u006fmpt":"b"}"#,
+        r#"{"model":"small","prompt":["a","b"]}"#,
+        r#"{"model":"small","prompt":[1,2]}"#,
+        r#"{"model":"small","prompt":null}"#,
+        r#"{"model":"small","prompt":"a","suffix":"b"}"#,
+        r#"{"model":"small","prompt":"a","suffix":null}"#,
+        r#"{"model":"small","prompt":"a","stream":"true"}"#,
+        r#"["small","a"]"#,
+    ] {
+        assert_eq!(
+            f.text().body(body).send().await.unwrap().status(),
+            400,
+            "{body}"
+        );
+    }
+    for model in ["shared", "mixed", "embed", "missing"] {
+        let response = f
+            .text()
+            .json(&json!({"model":model,"prompt":"Hi"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+    }
+    let body = json!({"model":"small","prompt":"x".repeat(4 * 1024 * 1024)});
+    assert_eq!(f.text().json(&body).send().await.unwrap().status(), 413);
     assert!(f.calls.try_recv().is_err());
 }
 

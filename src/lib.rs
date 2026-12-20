@@ -26,6 +26,8 @@ use serde::Deserialize;
 use serde_json::json;
 use subtle::ConstantTimeEq;
 
+const TEXT_COMPLETIONS: &str = "/v1/completions";
+
 #[derive(Default, Clone)]
 pub struct Upstream {
     pub endpoint: String,
@@ -103,7 +105,8 @@ pub async fn gateway(
     });
     let app = Router::new()
         .route("/v1/models", get(models_list).head(method_denied))
-        .route("/v1/chat/completions", post(chat))
+        .route("/v1/chat/completions", post(complete))
+        .route(TEXT_COMPLETIONS, post(complete))
         .method_not_allowed_fallback(method_denied)
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "Unknown route") })
@@ -146,37 +149,44 @@ fn parse_object<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Option<T> {
     serde_json::from_str(text).ok()
 }
 
-async fn chat(
+async fn complete(
     State(gateway): State<Arc<Gateway>>,
+    path: MatchedPath,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let body = match body {
         Ok(bytes) => bytes,
         Err(e) => return error(e.status(), "Cannot read request body"),
     };
-    let Some((model, range)) = translate::request_model(&body) else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "Expected a JSON object with one model ID",
-        );
+    let text = path.as_str() == TEXT_COMPLETIONS;
+    let Some((model, range)) = translate::request_model(&body, text) else {
+        let message = if text {
+            "Expected one model ID, one string prompt, no suffix and an optional boolean stream"
+        } else {
+            "Expected a JSON object with one model ID"
+        };
+        return error(StatusCode::BAD_REQUEST, message);
     };
     let Some(route) = gateway.routes.get(&model) else {
         return error(StatusCode::NOT_FOUND, "Unknown or ambiguous model");
     };
     let backend = &gateway.backends[route.index];
+    let mut url = backend.origin.clone();
+    url.set_path(path.as_str());
     let body = match &route.original {
         Some(original) => translate::replace(&body, range, original),
         None => body,
     };
     let upstream = gateway
         .client
-        .post(backend.chat_url.clone())
+        .post(url)
         .bearer_auth(&backend.key)
         .header(CONTENT_TYPE, "application/json")
         .body(body)
         .send()
         .await;
-    let mut response = relay(upstream, route.original.as_ref().map(|_| model.as_str())).await;
+    let public_id = route.original.as_ref().map(|_| model.as_str());
+    let mut response = relay(upstream, public_id, text).await;
     response.extensions_mut().insert(Routed {
         model,
         backend: route.index + 1,
@@ -187,6 +197,7 @@ async fn chat(
 async fn relay(
     upstream: Result<reqwest::Response, reqwest::Error>,
     public_id: Option<&str>,
+    text: bool,
 ) -> Response {
     let response = match upstream {
         Ok(r) => r,
@@ -207,13 +218,16 @@ async fn relay(
         Some("text/event-stream") => "text/event-stream",
         _ => return error(StatusCode::BAD_GATEWAY, "Unexpected upstream response"),
     };
-    let body = match public_id {
-        None => Body::from_stream(response.bytes_stream()),
-        Some(id) if content_type == "text/event-stream" => translate::stream(response, id),
-        Some(id) => match translate::completion(response, id).await {
+    // oMLX can send an error inside a successful text response after a keepalive.
+    let body = if !text && public_id.is_none() {
+        Body::from_stream(response.bytes_stream())
+    } else if content_type == "text/event-stream" {
+        translate::stream(response, public_id)
+    } else {
+        match translate::completion(response, public_id).await {
             Some(body) => body,
             None => return error(StatusCode::BAD_GATEWAY, "Invalid upstream completion"),
-        },
+        }
     };
     (status, [(CONTENT_TYPE, content_type)], body).into_response()
 }

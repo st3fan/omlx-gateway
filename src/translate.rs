@@ -10,22 +10,59 @@ const LIMIT: usize = 4 * 1024 * 1024;
 const INVALID: &str = "invalid upstream event";
 
 #[derive(Deserialize)]
-struct Chat<'a> {
-    #[serde(borrow, default, deserialize_with = "present_model")]
-    model: Option<&'a RawValue>,
+struct ChatRequest<'a> {
+    #[serde(borrow)]
+    model: &'a RawValue,
 }
 
-// A stream event may omit model, but an explicit null is not a model ID.
-fn present_model<'de, D: serde::Deserializer<'de>>(
+#[derive(Deserialize)]
+struct TextRequest<'a> {
+    #[serde(borrow)]
+    model: &'a RawValue,
+    #[serde(borrow)]
+    prompt: &'a RawValue,
+    #[serde(default, rename = "stream")]
+    _stream: bool,
+    #[serde(borrow, default, deserialize_with = "present_value")]
+    suffix: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct Completion<'a> {
+    #[serde(borrow, default, deserialize_with = "present_value")]
+    model: Option<&'a RawValue>,
+    error: Option<serde::de::IgnoredAny>,
+}
+
+// Distinguish an absent field from an explicit JSON null.
+fn present_value<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<&'de RawValue>, D::Error> {
     <&RawValue>::deserialize(d).map(Some)
 }
 
 // Borrow the actual JSON token so identical strings elsewhere in the body stay untouched.
+pub fn request_model(bytes: &[u8], text: bool) -> Option<(String, Range<usize>)> {
+    let raw = if text {
+        let request = crate::parse_object::<TextRequest>(bytes)?;
+        if !request.prompt.get().starts_with('"') || request.suffix.is_some() {
+            return None;
+        }
+        request.model
+    } else {
+        crate::parse_object::<ChatRequest>(bytes)?.model
+    };
+    let id = serde_json::from_str(raw.get()).ok()?;
+    let range = bytes.subslice_range(raw.get().as_bytes())?;
+    Some((id, range.into()))
+}
+
 fn model_range(bytes: &[u8]) -> Result<Option<Range<usize>>, &'static str> {
-    let chat = crate::parse_object::<Chat>(bytes).ok_or(INVALID)?;
-    let Some(raw) = chat.model else {
+    let completion = crate::parse_object::<Completion>(bytes).ok_or(INVALID)?;
+    if completion.error.is_some() {
+        return Err(INVALID);
+    }
+    let Some(raw) = completion.model else {
         return Ok(None);
     };
     if !raw.get().starts_with('"') {
@@ -33,12 +70,6 @@ fn model_range(bytes: &[u8]) -> Result<Option<Range<usize>>, &'static str> {
     }
     let range = bytes.subslice_range(raw.get().as_bytes()).ok_or(INVALID)?;
     Ok(Some(range.into()))
-}
-
-pub fn request_model(bytes: &[u8]) -> Option<(String, Range<usize>)> {
-    let range = model_range(bytes).ok()??;
-    let id = serde_json::from_slice(&bytes[range.clone()]).ok()?;
-    Some((id, range))
 }
 
 pub fn replace(bytes: &[u8], range: Range<usize>, id: &str) -> Bytes {
@@ -49,18 +80,21 @@ pub fn replace(bytes: &[u8], range: Range<usize>, id: &str) -> Bytes {
     result.into()
 }
 
-pub async fn completion(response: Response, id: &str) -> Option<Body> {
+pub async fn completion(response: Response, id: Option<&str>) -> Option<Body> {
     let bytes = to_bytes(Body::from_stream(response.bytes_stream()), LIMIT)
         .await
         .ok()?;
     let range = model_range(&bytes).ok()??;
-    Some(Body::from(replace(&bytes, range, id)))
+    Some(Body::from(match id {
+        Some(id) => replace(&bytes, range, id),
+        None => bytes,
+    }))
 }
 
-pub fn stream(response: Response, id: &str) -> Body {
+pub fn stream(response: Response, id: Option<&str>) -> Body {
     let events = Events {
         response,
-        id: id.to_owned(),
+        id: id.map(str::to_owned),
         chunk: Bytes::new(),
     };
     Body::from_stream(try_unfold(events, Events::next))
@@ -68,7 +102,7 @@ pub fn stream(response: Response, id: &str) -> Body {
 
 struct Events {
     response: Response,
-    id: String,
+    id: Option<String>,
     chunk: Bytes,
 }
 
@@ -104,7 +138,7 @@ impl Events {
                         event.push(b'\n');
                         self.chunk = self.chunk.slice(1..);
                     }
-                    return Ok(Some((rewrite_event(event, &self.id)?, self)));
+                    return Ok(Some((rewrite_event(event, self.id.as_deref())?, self)));
                 }
                 empty_line = newline;
             }
@@ -113,7 +147,7 @@ impl Events {
     }
 }
 
-fn rewrite_event(event: Vec<u8>, id: &str) -> Result<Bytes, &'static str> {
+fn rewrite_event(event: Vec<u8>, id: Option<&str>) -> Result<Bytes, &'static str> {
     // Align the JSON with the original event offsets, including across multiple data lines.
     // Only the model token is replaced; comments, SSE fields and line endings survive.
     let mut data = Vec::new();
@@ -128,8 +162,8 @@ fn rewrite_event(event: Vec<u8>, id: &str) -> Result<Bytes, &'static str> {
     if data.trim_ascii().is_empty() || data.trim_ascii() == b"[DONE]" {
         return Ok(event.into());
     }
-    match model_range(&data)? {
-        Some(range) => Ok(replace(&event, range, id)),
-        None => Ok(event.into()),
+    match (model_range(&data)?, id) {
+        (Some(range), Some(id)) => Ok(replace(&event, range, id)),
+        _ => Ok(event.into()),
     }
 }

@@ -7,13 +7,13 @@ use serde_json::{Map, Value};
 
 pub struct Backend {
     pub key: String,
-    pub chat_url: Url,
+    pub origin: Url,
     pub prefix: Option<String>,
 }
 
 impl Backend {
     pub fn new(endpoint: &str, key: String, prefix: Option<String>) -> Result<Self, &'static str> {
-        let mut url = Url::parse(endpoint).map_err(|_| "invalid oMLX endpoint")?;
+        let url = Url::parse(endpoint).map_err(|_| "invalid oMLX endpoint")?;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
             || url.password().is_some()
@@ -23,16 +23,15 @@ impl Backend {
         {
             return Err("expected an oMLX HTTP(S) origin");
         }
-        url.set_path("/v1/chat/completions");
         Ok(Self {
             key,
-            chat_url: url,
+            origin: url,
             prefix,
         })
     }
 
     pub async fn discover(&self, client: &Client) -> Result<Catalog, &'static str> {
-        let mut url = self.chat_url.clone();
+        let mut url = self.origin.clone();
         url.set_path("/v1/models");
         let response = client
             .get(url)
@@ -120,7 +119,7 @@ fn startup_summary(backends: &[Backend], ids: Vec<Vec<&str>>, ambiguous: usize) 
     let mut out = format!("oMLX Gateway v{}\n", env!("CARGO_PKG_VERSION"));
     let mut total = 0;
     for (index, (server, models)) in backends.iter().zip(ids).enumerate() {
-        let host = server.chat_url.host_str().unwrap();
+        let host = server.origin.host_str().unwrap();
         // Validated keys are ASCII. Never show an entire short key.
         let key = &server.key;
         let suffix = if key.len() > 2 {
