@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Barrier, Notify, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
-const KEY: &str = "client-secret";
+const KEY: &str = "e45f19ad87c2b671dc6036ac489fb570";
 const FIRST: &str = "first-secret";
 const SECOND: &str = "second-secret";
 const TOOL_DELTA: &str = r#""choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"model\":\"resolved\"}"}}]}}]"#;
@@ -1226,6 +1226,65 @@ fn binary_rejects_invalid_backend_configuration_before_discovery() {
     for invalid in ["", "http://private.invalid/v1"] {
         cmd.env("OMLX3_ENDPOINT", invalid);
         rejects(&mut cmd, "OMLX3_ENDPOINT");
+    }
+}
+
+#[tokio::test]
+async fn rejects_weak_gateway_keys_before_discovery() {
+    let (tx, _calls) = mpsc::unbounded_channel();
+    let [mut mock, _] = Fixture::mocks(Ipv4Addr::LOCALHOST, tx, Arc::new(Notify::new())).await;
+    for bad in [
+        &KEY[..31],
+        "replace-with-a-strong-independent-key",
+        "replace-with-your-gateway-key",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "passwordpasswordpasswordpassword",
+        &"aZ49xB27".repeat(6), // Scores 3/4 despite its length and character mix.
+        &format!("{KEY},"),
+        &format!("{KEY} "),
+    ] {
+        let error = gateway(bad, [mock.upstream.clone()]).await.unwrap_err();
+        assert!(error.contains("GATEWAY_API_KEY"));
+        assert!(error.contains("openssl rand -hex 32"));
+        assert!(!error.contains(bad));
+    }
+    assert!(mock.discovery.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn restarting_with_a_new_gateway_key_revokes_the_old_one() {
+    let (tx, _calls) = mpsc::unbounded_channel();
+    let [mut mock, _] = Fixture::mocks(Ipv4Addr::LOCALHOST, tx, Arc::new(Notify::new())).await;
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let replacement = "70a3e91dc41868d294bb245c0ef33f479687a36b7e1924bdc948f1b3aee04271";
+    for current in [KEY, replacement] {
+        let (app, _) = gateway(current, [mock.upstream.clone()]).await.unwrap();
+        mock.assert_discovery();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/v1/models", listener.local_addr().unwrap());
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async { stopped.await.unwrap() })
+                .await
+                .unwrap();
+        });
+        if current == replacement {
+            let old = client.get(&url).bearer_auth(KEY).send().await.unwrap();
+            assert_eq!(old.status(), 401);
+            assert!(mock.discovery.try_recv().is_err());
+        }
+        let response = client.get(&url).bearer_auth(current).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        mock.assert_discovery();
+        stop.send(()).unwrap();
+        server.await.unwrap();
     }
 }
 
