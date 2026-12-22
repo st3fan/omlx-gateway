@@ -855,6 +855,7 @@ dependencies = [
  "async-openai",
  "axum",
  "futures-util",
+ "ipnet",
  "rand 0.9.5",
  "reqwest",
  "serde",
@@ -862,6 +863,7 @@ dependencies = [
  "subtle",
  "tokio",
  "tokio-stream",
+ "url",
 ]
 
 [[package]]

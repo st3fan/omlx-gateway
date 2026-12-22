@@ -157,6 +157,7 @@ async fn exercise(prefixes: [Option<String>; 2]) {
             endpoint: endpoint.clone(),
             key: key.clone(),
             prefix: prefix.clone(),
+            allow_http: false,
         });
     let (app, _) = omlx_gateway::gateway(&key, upstreams).await.unwrap();
     let gateway = (common::serve(app).await, key);

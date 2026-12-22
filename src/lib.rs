@@ -1,10 +1,8 @@
 mod catalog;
 mod translate;
+mod transport;
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 
 use axum::{
     Json, Router,
@@ -19,7 +17,6 @@ use axum::{
     routing::{get, post},
 };
 use catalog::Backend;
-use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
 use subtle::ConstantTimeEq;
@@ -31,17 +28,17 @@ pub struct Upstream {
     pub endpoint: String,
     pub key: String,
     pub prefix: Option<String>,
+    pub allow_http: bool,
 }
 
 struct Gateway {
     key: String,
-    client: Client,
     backends: Vec<Backend>,
 }
 
 impl Gateway {
     async fn snapshot(&self) -> Result<catalog::Snapshot, Response> {
-        catalog::discover(&self.client, &self.backends)
+        catalog::discover(&self.backends)
             .await
             .map_err(|_| error(StatusCode::BAD_GATEWAY, "Model catalog unavailable"))
     }
@@ -76,26 +73,17 @@ pub async fn gateway(
                 "set a valid OMLX{number}_API_KEY distinct from GATEWAY_API_KEY"
             ));
         }
-        let backend = Backend::new(&server.endpoint, server.key, server.prefix)
-            .map_err(|error| format!("OMLX{number}_ENDPOINT: {error}"))?;
+        let backend =
+            Backend::new(server).map_err(|error| format!("OMLX{number}_ENDPOINT: {error}"))?;
         backends.push(backend);
     }
     if backends.is_empty() {
         return Err("set OMLX1_ENDPOINT and OMLX1_API_KEY".into());
     }
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|_| "cannot initialize HTTP client")?;
-    let snapshot = catalog::discover(&client, &backends).await?;
+    let snapshot = catalog::discover(&backends).await?;
     let summary = catalog::startup_summary(&backends, &snapshot);
     let state = Arc::new(Gateway {
         key: key.into(),
-        client,
         backends,
     });
     let app = Router::new()
@@ -178,7 +166,7 @@ async fn complete(
         Some(original) => translate::replace(&body, range, original),
         None => body,
     };
-    let upstream = gateway
+    let upstream = backend
         .client
         .post(url)
         .bearer_auth(&backend.key)

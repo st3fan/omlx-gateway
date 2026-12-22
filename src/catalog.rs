@@ -7,14 +7,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub struct Backend {
+    pub client: Client,
     pub key: String,
     pub origin: Url,
     pub prefix: Option<String>,
 }
 
 impl Backend {
-    pub fn new(endpoint: &str, key: String, prefix: Option<String>) -> Result<Self, &'static str> {
-        let url = Url::parse(endpoint).map_err(|_| "invalid oMLX endpoint")?;
+    pub fn new(server: crate::Upstream) -> Result<Self, &'static str> {
+        let url = Url::parse(&server.endpoint).map_err(|_| "invalid oMLX endpoint")?;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
             || url.password().is_some()
@@ -25,16 +26,18 @@ impl Backend {
             return Err("expected an oMLX HTTP(S) origin");
         }
         Ok(Self {
-            key,
+            client: crate::transport::client(&url, server.allow_http)?,
+            key: server.key,
             origin: url,
-            prefix,
+            prefix: server.prefix,
         })
     }
 
-    async fn discover(&self, client: &Client) -> Result<Catalog, &'static str> {
+    async fn discover(&self) -> Result<Catalog, &'static str> {
         let mut url = self.origin.clone();
         url.set_path("/v1/models");
-        let response = client
+        let response = self
+            .client
             .get(url)
             .bearer_auth(&self.key)
             .timeout(Duration::from_secs(15))
@@ -86,11 +89,11 @@ impl Snapshot {
     }
 }
 
-pub async fn discover(client: &Client, backends: &[Backend]) -> Result<Snapshot, String> {
+pub async fn discover(backends: &[Backend]) -> Result<Snapshot, String> {
     // Keep catalog indices aligned with the backends even when discovery finishes out of order.
     let catalogs = try_join_all((1..).zip(backends).map(async |(number, backend)| {
         backend
-            .discover(client)
+            .discover()
             .await
             .map_err(|error| format!("omlx{number}: {error}"))
     }))

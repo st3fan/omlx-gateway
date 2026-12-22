@@ -5,7 +5,7 @@ use tokio::net::TcpListener;
 fn upstreams(vars: impl Iterator<Item = (OsString, OsString)>) -> Result<Vec<Upstream>, String> {
     let mut servers = BTreeMap::<usize, Upstream>::new();
     for (name, value) in vars {
-        let Some((number, field @ ("ENDPOINT" | "API_KEY" | "PREFIX"))) = name
+        let Some((number, field @ ("ENDPOINT" | "API_KEY" | "PREFIX" | "ALLOW_HTTP"))) = name
             .to_str()
             .and_then(|s| s.strip_prefix("OMLX"))
             .and_then(|s| s.split_once('_'))
@@ -30,6 +30,11 @@ fn upstreams(vars: impl Iterator<Item = (OsString, OsString)>) -> Result<Vec<Ups
         match field {
             "ENDPOINT" => server.endpoint = value,
             "API_KEY" => server.key = value,
+            "ALLOW_HTTP" => {
+                server.allow_http = value.parse().map_err(|_| {
+                    format!("invalid OMLX{index}_ALLOW_HTTP: expected true or false")
+                })?;
+            }
             _ => server.prefix = Some(value),
         }
     }

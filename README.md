@@ -54,10 +54,15 @@ export OMLX2_PREFIX=MacStudio
 | `GATEWAY_API_KEY` | Yes | Client bearer key. Never reuse an oMLX key. |
 | `OMLX<N>_ENDPOINT` | Per server | HTTP(S) origin with optional port, **without** `/v1`. Use HTTPS for remote servers. |
 | `OMLX<N>_API_KEY` | Per server | That server’s inference key. |
+| `OMLX<N>_ALLOW_HTTP` | No | `false` by default. Set `true` to allow plaintext HTTP to any address for this server only. |
 | `OMLX<N>_PREFIX` | No | Case-sensitive label: ASCII letters, digits, `-`, `_` or `.`. Omit to keep original IDs. |
 | `GATEWAY_BIND_ADDR` | No | `IP:port`. Defaults to `127.0.0.1:8080` locally and `0.0.0.0:8080` inside Docker. |
 
 Number servers from `1` without gaps. For one server, omit the `OMLX2_` variables. For more, repeat the pattern and pass the additional variables to Docker or Compose.
+
+By default, HTTP works only on loopback, private IPv4 networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and IPv6 unique local networks (`fc00::/7`). The gateway checks literal addresses and every new DNS lookup, including the startup fetch of `/v1/models`. If any answer falls outside those ranges, the gateway refuses the connection.
+
+**HTTP exposes the upstream key, prompts and responses to anyone who can observe the connection.** Prefer HTTPS. Only set `OMLX2_ALLOW_HTTP=true`, for example, if you accept that risk for server 2.
 
 If both servers offer `Qwen3-8B`, the example gives you `MacBookPro/Qwen3-8B` and `MacStudio/Qwen3-8B`. The gateway excludes duplicate IDs.
 
@@ -77,6 +82,8 @@ cargo run --release --locked
 
 The examples pin `:0.4.0` for Linux AMD64 and ARM64. Use `:develop` to try the latest build from `main`.
 
+**Version 0.4.0 predates the HTTP restrictions.** It ignores `OMLX<N>_ALLOW_HTTP` and permits HTTP to any address. Use a build that includes the restriction before relying on it.
+
 On Docker Desktop, use `host.docker.internal` instead of `127.0.0.1` for oMLX on the host Mac:
 
 ```sh
@@ -88,8 +95,8 @@ Keep the published port on loopback and use a trusted Docker network.
 ```sh
 docker run --rm --read-only --cap-drop=ALL -p 127.0.0.1:8080:8080 \
   -e GATEWAY_API_KEY \
-  -e OMLX1_ENDPOINT -e OMLX1_API_KEY -e OMLX1_PREFIX \
-  -e OMLX2_ENDPOINT -e OMLX2_API_KEY -e OMLX2_PREFIX \
+  -e OMLX1_ENDPOINT -e OMLX1_API_KEY -e OMLX1_PREFIX -e OMLX1_ALLOW_HTTP \
+  -e OMLX2_ENDPOINT -e OMLX2_API_KEY -e OMLX2_PREFIX -e OMLX2_ALLOW_HTTP \
   ghcr.io/st3fan/omlx-gateway:0.4.0
 ```
 
@@ -110,9 +117,11 @@ services:
       - OMLX1_ENDPOINT
       - OMLX1_API_KEY
       - OMLX1_PREFIX
+      - OMLX1_ALLOW_HTTP
       - OMLX2_ENDPOINT
       - OMLX2_API_KEY
       - OMLX2_PREFIX
+      - OMLX2_ALLOW_HTTP
 ```
 
 ```sh
