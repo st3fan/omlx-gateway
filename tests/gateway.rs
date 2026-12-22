@@ -38,6 +38,7 @@ fn server(endpoint: String, key: &str) -> Upstream {
         endpoint,
         key: key.into(),
         prefix: None,
+        allow_http: false,
     }
 }
 
@@ -1199,6 +1200,17 @@ fn binary_rejects_invalid_backend_configuration_before_discovery() {
         rejects(&mut cmd, "OMLX3_API_KEY");
     }
     cmd.env("OMLX3_API_KEY", "third-secret");
+    cmd.env("OMLX1_ALLOW_HTTP", "true")
+        .env("OMLX2_ALLOW_HTTP", "private");
+    rejects(&mut cmd, "OMLX2_ALLOW_HTTP");
+    cmd.env("OMLX2_ALLOW_HTTP", "false")
+        .env("OMLX1_ENDPOINT", "http://192.0.2.1")
+        .env("OMLX2_ENDPOINT", "http://[2001:db8::1]");
+    rejects(&mut cmd, "OMLX2_ENDPOINT");
+    cmd.env_remove("OMLX1_ALLOW_HTTP");
+    rejects(&mut cmd, "OMLX1_ENDPOINT");
+    cmd.env("OMLX1_ENDPOINT", endpoint)
+        .env("OMLX2_ENDPOINT", endpoint);
     for invalid in ["", "http://private.invalid/v1"] {
         cmd.env("OMLX3_ENDPOINT", invalid);
         rejects(&mut cmd, "OMLX3_ENDPOINT");
