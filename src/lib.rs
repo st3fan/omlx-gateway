@@ -49,8 +49,14 @@ pub async fn gateway(
     upstreams: impl IntoIterator<Item = Upstream>,
 ) -> Result<(Router, String), String> {
     let valid_key = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic() && b != b',');
-    if !valid_key(key) {
-        return Err("missing or invalid GATEWAY_API_KEY".into());
+    if !valid_key(key)
+        || key.len() < 32
+        || key == "replace-with-a-strong-independent-key"
+        || zxcvbn::zxcvbn(key, &[]).score() != zxcvbn::Score::Four
+    {
+        return Err(
+            "set GATEWAY_API_KEY to a strong key of at least 32 characters (generate with openssl rand -hex 32)".into(),
+        );
     }
     let mut backends = Vec::new();
     for (number, server) in (1..).zip(upstreams) {

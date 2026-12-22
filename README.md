@@ -35,7 +35,7 @@ opencode
 
 ## Configuration
 
-The gateway is configured with environment variables. Replace the example URLs and keys, then run **one** of the commands below in the same shell.
+The gateway is configured with environment variables. [Generate and store a gateway key](#managing-api-keys), replace the example URLs and keys, then run **one** of the commands below in the same shell. Load real keys from your secret store rather than typing them into shell history.
 
 ```sh
 export GATEWAY_API_KEY='replace-with-a-strong-independent-key'
@@ -51,7 +51,7 @@ export OMLX2_PREFIX=MacStudio
 
 | Variable | Required | Value |
 | --- | --- | --- |
-| `GATEWAY_API_KEY` | Yes | Client bearer key. Never reuse an oMLX key. |
+| `GATEWAY_API_KEY` | Yes | Client bearer key. At least 32 characters and a zxcvbn score of 4/4. Never reuse an oMLX key. |
 | `OMLX<N>_ENDPOINT` | Per server | HTTP(S) origin with optional port, **without** `/v1`. Use HTTPS for remote servers. |
 | `OMLX<N>_API_KEY` | Per server | That server’s inference key. |
 | `OMLX<N>_ALLOW_HTTP` | No | `false` by default. Set `true` to allow plaintext HTTP to any address for this server only. |
@@ -70,6 +70,19 @@ The gateway checks all servers in parallel at startup and for each model list or
 
 **Redact startup logs before sharing.** They list model IDs, server hostnames and the last two characters of each upstream key. Keys of two characters or fewer stay fully masked.
 
+## Managing API keys
+
+Generate a key once with `openssl rand -hex 32` in a private terminal. Store the 64 hex characters (256 random bits) in a password manager or secret store. Keep keys out of source control, shell history, logs and shared terminal output. Use a separate inference key from each oMLX server.
+
+**Before upgrading**, replace any weak gateway key. Startup requires at least 32 visible ASCII characters without commas or spaces, rejects the example key and requires the highest [zxcvbn](https://docs.rs/zxcvbn/) score. This screens for predictable patterns but cannot verify random generation. The length and score checks do not apply to oMLX keys.
+
+Rotate keys every 90 days or sooner if the issuer requires it. **If you suspect exposure, revoke immediately.** Stop the gateway for a compromised client key or revoke a compromised upstream key at its issuer, even if this interrupts service.
+
+1. For a gateway rotation, generate a new key and update `GATEWAY_API_KEY` and every client's `OMLX_GATEWAY_API_KEY`. All clients share one key. To revoke one client's access, give the replacement only to the remaining clients.
+2. For an upstream rotation, issue a replacement on that oMLX server and update its `OMLX<N>_API_KEY`. Keep it out of clients.
+3. Restart the gateway with the updated environment or recreate the container (`docker compose up -d --force-recreate`). Restart affected clients. A plain container restart keeps the old environment.
+4. Verify `GET /v1/models` returns `200` with the current gateway key and `401` with a retired gateway key. For a planned upstream rotation, revoke the old key on oMLX and verify discovery still works. Remove retired copies from secret stores.
+
 ## Running Locally
 
 Install [stable Rust and Cargo](https://rustup.rs/). From the repository root:
@@ -82,7 +95,7 @@ cargo run --release --locked
 
 The examples pin `:0.4.0` for Linux AMD64 and ARM64. Use `:develop` to try the latest build from `main`.
 
-**Version 0.4.0 predates the HTTP restrictions.** It ignores `OMLX<N>_ALLOW_HTTP` and permits HTTP to any address. Use a build that includes the restriction before relying on it.
+**Version 0.4.0 predates the gateway key strength checks and HTTP restrictions.** It ignores `OMLX<N>_ALLOW_HTTP` and permits HTTP to any address. Use a build that includes these checks before relying on them.
 
 On Docker Desktop, use `host.docker.internal` instead of `127.0.0.1` for oMLX on the host Mac:
 
