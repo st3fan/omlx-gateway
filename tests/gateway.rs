@@ -111,7 +111,10 @@ fn mock_completion(
             tx.send(Ok(DONE.into())).await.unwrap();
         });
         return (
-            [("content-type", "text/event-stream; charset=utf-8")],
+            [
+                ("content-type", "text/event-stream; charset=utf-8"),
+                ("cache-control", "no-cache"),
+            ],
             Body::from_stream(ReceiverStream::new(rx)),
         )
             .into_response();
@@ -409,7 +412,9 @@ async fn catalog_and_sdk_completions() {
     let models = sdk.models().list().await.unwrap();
     let ids: Vec<_> = models.data.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, ["small", "alias\nquoted\"", "big"]);
-    let actual: Value = f.models().send().await.unwrap().json().await.unwrap();
+    let response = f.models().send().await.unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let actual: Value = response.json().await.unwrap();
     assert_eq!(
         actual,
         json!({"object":"list","data":[model("small","llm"),model("alias\nquoted\"","vlm"),model("big","vlm")]})
@@ -669,6 +674,7 @@ async fn text_completions_preserve_prompts_and_translate_only_the_model() {
     let raw = r#" {"model":"Studio/org/shared", "prompt":"<before>  π\nStudio/org/shared<after>\t<middle>", "temperature":0.20,"top_p":0.9,"max_tokens":19,"stop":["\n","Studio/org/shared"],"stream":false} "#;
     let response = f.text().body(raw).send().await.unwrap();
     assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(response.headers()["content-type"], "application/json");
     assert_eq!(
         response.text().await.unwrap(),
@@ -700,6 +706,7 @@ async fn text_completions_stream_and_cancel() {
             .await
             .unwrap();
         assert_eq!(response.headers()["content-type"], "text/event-stream");
+        assert_eq!(response.headers()["cache-control"], "no-store");
         let first = format!("{TEXT_EVENT}\n\n").replacen("resolved", returned, 1);
         let mut bytes = Vec::new();
         while bytes.len() < first.len() {
@@ -766,6 +773,7 @@ async fn raw_routing_and_errors() {
         .await
         .unwrap();
     assert!(!response.headers().contains_key("x-private"));
+    assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(response.text().await.unwrap(), TOOL_REPLY);
     let call = f.calls.try_recv().unwrap();
     assert_eq!(call.server, 1);
@@ -783,6 +791,7 @@ async fn raw_routing_and_errors() {
             .await
             .unwrap();
         assert_eq!(response.status(), 502);
+        assert_eq!(response.headers()["cache-control"], "no-store");
         assert!(!response.headers().contains_key("x-private"));
         let error = response.json::<Value>().await.unwrap();
         assert_eq!(error["error"]["message"], "Upstream failed");
@@ -869,6 +878,7 @@ async fn streams_before_upstream_finishes() {
             .await
             .unwrap();
         assert_eq!(response.headers()["content-type"], "text/event-stream");
+        assert_eq!(response.headers()["cache-control"], "no-store");
         let first = format!(
             ": keepalive\r\n\r\ndata: {{\"model\":\"{returned}\",\r\ndata: \"delta\":{{\"model\":\"resolved\"}}}}\r\n\r\n"
         );
@@ -916,7 +926,9 @@ async fn rejects_before_forwarding() {
                 .bearer_auth(KEY)
                 .bearer_auth(KEY),
         ] {
-            assert_eq!(bad.send().await.unwrap().status(), 401);
+            let response = bad.send().await.unwrap();
+            assert_eq!(response.status(), 401);
+            assert_eq!(response.headers()["cache-control"], "no-store");
         }
     }
     let models = format!("{}/v1/models", f.base);

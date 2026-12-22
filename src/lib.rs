@@ -10,7 +10,7 @@ use axum::{
     extract::{DefaultBodyLimit, MatchedPath, Request, State, rejection::BytesRejection},
     http::{
         HeaderMap, StatusCode,
-        header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE},
+        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE},
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -94,6 +94,9 @@ pub async fn gateway(
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "Unknown route") })
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+        .layer(middleware::map_response(async |response: Response| {
+            ([(CACHE_CONTROL, "no-store")], response)
+        }))
         .layer(middleware::from_fn(log_request))
         .with_state(state);
     Ok((app, summary))
