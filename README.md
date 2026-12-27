@@ -120,7 +120,7 @@ curl --fail-with-body "$OMLX_GATEWAY_BASE_URL/embeddings" \
 
 `POST /v1/embeddings` requires `model` and `input` (one string or an array of 1 to 64 strings). Optional fields are `encoding_format` (`float` by default or `base64`), `dimensions` (a positive integer) and `truncation` (a boolean). The gateway rejects duplicate fields, token arrays, media, `max_length`, `items`, `stream` and all other parameters. It stores no vectors or index.
 
-To ask oMLX to keep the end of each input, add `"truncation": false` to the request above. This oMLX extension requires a gateway build newer than v0.5.0. Unlike the Responses API's `"auto"` or `"disabled"`, it takes `true` or `false`. The gateway forwards the flag unchanged and leaves it out if you omit it. [oMLX v0.8.9 defaults to `true`](https://github.com/jundot/omlx/blob/v0.8.9/omlx/api/embedding_models.py#L86-L89).
+To ask oMLX to keep the end of each input, add `"truncation": false` to the request above. This oMLX extension requires gateway v0.5.1 or later. Unlike the Responses API's `"auto"` or `"disabled"`, it takes `true` or `false`. The gateway forwards the flag unchanged and leaves it out if you omit it. [oMLX v0.8.9 defaults to `true`](https://github.com/jundot/omlx/blob/v0.8.9/omlx/api/embedding_models.py#L86-L89).
 
 Keep inputs within the model's context window. Disabling truncation can increase memory use, and some model processors still clip text. Do not rely on a specific HTTP error for oversized inputs.
 
@@ -149,7 +149,7 @@ cargo run --release --locked
 
 ## Running in Docker
 
-The examples pin `:0.5.0` for Linux AMD64 and ARM64. Use `:develop` to try the latest build from `main`.
+The examples pin `:0.5.1` for Linux AMD64 and ARM64. Use `:develop` to try the latest build from `main`.
 
 **Upgrading from v0.4.0:** Check your [gateway key](#managing-api-keys) and [upstream URLs](#configuration) before restarting. Weak gateway keys now prevent startup. For servers outside the allowed private networks, switch to HTTPS.
 
@@ -166,7 +166,7 @@ docker run --rm --read-only --cap-drop=ALL -p 127.0.0.1:8080:8080 \
   -e GATEWAY_API_KEY \
   -e OMLX1_ENDPOINT -e OMLX1_API_KEY -e OMLX1_PREFIX -e OMLX1_ALLOW_HTTP \
   -e OMLX2_ENDPOINT -e OMLX2_API_KEY -e OMLX2_PREFIX -e OMLX2_ALLOW_HTTP \
-  ghcr.io/st3fan/omlx-gateway:0.5.0
+  ghcr.io/st3fan/omlx-gateway:0.5.1
 ```
 
 ## Running from Docker Compose
@@ -176,7 +176,7 @@ Use the same exports as [Docker](#running-in-docker). Save this as `compose.yaml
 ```yaml
 services:
   gateway:
-    image: ghcr.io/st3fan/omlx-gateway:0.5.0
+    image: ghcr.io/st3fan/omlx-gateway:0.5.1
     read_only: true
     cap_drop: [ALL]
     ports:
