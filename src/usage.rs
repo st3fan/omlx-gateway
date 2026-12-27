@@ -1,24 +1,23 @@
+mod store;
+
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    fs::{self, File},
-    io::{self, Write},
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use axum::{
     body::Body,
-    extract::State,
+    extract::{MatchedPath, State},
     http::{HeaderMap, StatusCode, header::WWW_AUTHENTICATE},
     response::{Html, IntoResponse, Response},
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use futures_util::stream::try_unfold;
-use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
-use time::{Date, OffsetDateTime, format_description::well_known::Iso8601};
-use tokio::task::spawn_blocking;
+use serde::Deserialize;
+use serde_json::{Value, value::RawValue};
+use time::OffsetDateTime;
+use tokio::task::{JoinHandle, spawn_blocking};
 
 pub struct UsageConfig {
     pub directory: PathBuf,
@@ -27,114 +26,15 @@ pub struct UsageConfig {
 
 pub struct Dashboard {
     credential: String,
-    history: Mutex<History>,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct Counts {
-    sessions: u64,
-    requests: u64,
-    tokens: u64,
-    missing: u64,
-}
-
-type Day = BTreeMap<String, Counts>;
-
-struct History {
-    directory: PathBuf,
-    lock: File,
-    days: BTreeMap<String, Day>,
-    dirty: BTreeSet<String>,
-    last: HashMap<String, Instant>,
+    history: Mutex<store::History>,
 }
 
 impl Dashboard {
-    pub fn open(config: UsageConfig) -> io::Result<Self> {
-        let directory = config.directory;
-        let lock = File::open(&directory)?;
-        lock.try_lock()?;
-        let mut days = BTreeMap::new();
-        for entry in fs::read_dir(&directory)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(date) = name
-                .to_str()
-                .and_then(|s| s.strip_prefix("usage-"))
-                .and_then(|s| s.strip_suffix(".json"))
-            else {
-                continue;
-            };
-            if !entry.file_type()?.is_file()
-                || !Date::parse(date, &Iso8601::DATE).is_ok_and(|d| d.to_string() == date)
-            {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            days.insert(
-                date.to_owned(),
-                serde_json::from_slice(&fs::read(entry.path())?)?,
-            );
-        }
-        let history = History {
-            directory,
-            lock,
-            days,
-            dirty: BTreeSet::new(),
-            last: HashMap::new(),
-        };
-        // Exercise the same write and rename needed by the first inference, even on an empty volume.
-        history.save(&OffsetDateTime::now_utc().date().to_string())?;
+    pub fn open(config: UsageConfig) -> Result<Self, ()> {
         Ok(Self {
             credential: BASE64_STANDARD.encode(format!("operator:{}", config.password)),
-            history: Mutex::new(history),
+            history: Mutex::new(store::History::open(&config.directory).map_err(|_| ())?),
         })
-    }
-}
-
-impl History {
-    fn save(&self, date: &str) -> io::Result<()> {
-        // The directory lock excludes a second gateway. A crash may leave the staging file behind.
-        let staging = self.directory.join(".usage.tmp");
-        match fs::remove_file(&staging) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => (),
-        }
-        let mut options = File::options();
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.create_new(true).write(true).open(&staging)?;
-        file.write_all(&serde_json::to_vec(
-            self.days.get(date).unwrap_or(&Day::new()),
-        )?)?;
-        file.sync_all()?;
-        fs::rename(staging, self.directory.join(format!("usage-{date}.json")))?;
-        self.lock.sync_all()
-    }
-
-    fn record(&mut self, model: String, tokens: Option<u64>, date: Date, now: Instant) {
-        let day = date.to_string();
-        let counts = self
-            .days
-            .entry(day.clone())
-            .or_default()
-            .entry(model.clone())
-            .or_default();
-        let last = self.last.insert(model, now);
-        if last.is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(30 * 60)) {
-            counts.sessions = counts.sessions.saturating_add(1);
-        }
-        counts.requests = counts.requests.saturating_add(1);
-        if let Some(total) = tokens.and_then(|n| counts.tokens.checked_add(n)) {
-            counts.tokens = total;
-        } else {
-            counts.missing = counts.missing.saturating_add(1);
-        }
-        self.dirty.insert(day);
-        // A later successful write also catches up unsaved counts, even across midnight.
-        for day in self.dirty.clone() {
-            if self.save(&day).is_ok() {
-                self.dirty.remove(&day);
-            }
-        }
     }
 }
 
@@ -147,31 +47,23 @@ pub async fn homepage(State(dashboard): State<Arc<Dashboard>>, headers: HeaderMa
             .into_response();
     }
     let html = spawn_blocking(move || {
-        #[derive(Serialize)]
-        struct Snapshot<'a> {
-            today: String,
-            unsaved: bool,
-            days: &'a BTreeMap<String, Day>,
-        }
-        let history = dashboard.history.lock().unwrap();
-        let json = serde_json::to_string(&Snapshot {
-            today: OffsetDateTime::now_utc().date().to_string(),
-            unsaved: !history.dirty.is_empty(),
-            days: &history.days,
-        })
-        .unwrap();
-        drop(history);
+        let snapshot = dashboard
+            .history
+            .lock()
+            .unwrap()
+            .snapshot(OffsetDateTime::now_utc())?;
         // A model ID can contain HTML, including a closing script tag.
-        let data = json
+        let data = serde_json::to_string(&snapshot)
+            .unwrap()
             .replace('<', "\\u003c")
             .replace('>', "\\u003e")
             .replace('&', "\\u0026");
-        include_str!("dashboard.html").replace("__USAGE_JSON__", &data)
+        Ok::<_, rusqlite::Error>(include_str!("dashboard.html").replace("__USAGE_JSON__", &data))
     })
     .await;
     const POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
     match html {
-        Ok(page) => (
+        Ok(Ok(page)) => (
             [
                 ("content-security-policy", POLICY),
                 ("referrer-policy", "no-referrer"),
@@ -179,32 +71,73 @@ pub async fn homepage(State(dashboard): State<Arc<Dashboard>>, headers: HeaderMa
             Html(page),
         )
             .into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Usage history is unavailable",
+        )
+            .into_response(),
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Report {
-    total_tokens: Option<u64>,
+    total_tokens: Option<i64>,
     #[serde(alias = "prompt_tokens")]
-    input_tokens: Option<u64>,
+    input_tokens: Option<i64>,
     #[serde(alias = "completion_tokens")]
-    output_tokens: Option<u64>,
+    output_tokens: Option<i64>,
+}
+
+#[derive(Default)]
+struct Call {
+    completed_ms: i64,
+    endpoint: String,
+    model: Option<String>,
+    status: Option<u16>,
+    outcome: &'static str,
+    streaming: bool,
+    tokens: Report,
+    duration_ms: i64,
+    first_token_ms: Option<i64>,
+    session_start: bool,
+}
+
+// Axum clones extensions. Only one handler can claim the call, even for a stream
+// whose body lives longer than the middleware that authenticated it.
+#[derive(Clone)]
+pub struct Pending(Arc<Mutex<Option<Tracker>>>);
+
+impl Pending {
+    pub fn new(dashboard: Arc<Dashboard>, path: MatchedPath) -> Self {
+        Self(Arc::new(Mutex::new(Some(Tracker {
+            dashboard: Some(dashboard),
+            start: Instant::now(),
+            call: Call {
+                endpoint: path.as_str().to_owned(),
+                ..Call::default()
+            },
+        }))))
+    }
+
+    pub fn take(&self) -> Option<Tracker> {
+        self.0.lock().unwrap().take()
+    }
 }
 
 pub struct Tracker {
-    dashboard: Arc<Dashboard>,
-    model: String,
-    tokens: Option<u64>,
+    dashboard: Option<Arc<Dashboard>>,
+    start: Instant,
+    call: Call,
 }
 
 impl Tracker {
-    pub fn new(dashboard: Arc<Dashboard>, model: String) -> Self {
-        Self {
-            dashboard,
-            model,
-            tokens: None,
-        }
+    pub fn routed(&mut self, model: &str) {
+        self.call.model = Some(model.to_owned());
+    }
+
+    pub fn body(&mut self, status: StatusCode, streaming: bool) {
+        self.call.status = Some(status.as_u16());
+        self.call.streaming = streaming;
     }
 
     // Usage is cumulative, not a delta. Never add repeated stream reports together.
@@ -218,31 +151,87 @@ impl Tracker {
         let Some(reply) = crate::parse_object::<Reply>(bytes) else {
             return false;
         };
-        if let Some(raw) = reply.usage {
-            self.tokens = crate::parse_object::<Report>(raw.get().as_bytes()).and_then(|r| {
-                r.total_tokens
-                    .or_else(|| r.input_tokens?.checked_add(r.output_tokens?))
-            });
+        if let Some(raw) = reply.usage
+            && let Some(mut report) = crate::parse_object::<Report>(raw.get().as_bytes())
+        {
+            report.input_tokens = report.input_tokens.filter(|n| *n >= 0);
+            report.output_tokens = report.output_tokens.filter(|n| *n >= 0);
+            report.total_tokens = report
+                .total_tokens
+                .filter(|n| *n >= 0)
+                .or_else(|| report.input_tokens?.checked_add(report.output_tokens?));
+            self.call.tokens = report;
+        }
+        if self.waiting_for_output()
+            && self.call.endpoint != crate::RESPONSES
+            && let Some(frame) = crate::parse_object::<Value>(bytes)
+            && frame["choices"].as_array().is_some_and(|choices| {
+                choices.iter().any(|choice| {
+                    let delta = &choice["delta"];
+                    [
+                        &choice["text"],
+                        &delta["content"],
+                        &delta["reasoning_content"],
+                    ]
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                        || delta["tool_calls"].as_array().is_some_and(|calls| {
+                            calls.iter().any(|c| {
+                                c["function"]["arguments"]
+                                    .as_str()
+                                    .is_some_and(|s| !s.is_empty())
+                            })
+                        })
+                })
+            })
+        {
+            self.first_output();
         }
         reply.error.is_none()
     }
 
-    pub async fn finish(self) {
-        let _ = spawn_blocking(move || {
-            let mut history = self.dashboard.history.lock().unwrap();
-            history.record(
-                self.model,
-                self.tokens,
-                OffsetDateTime::now_utc().date(),
-                Instant::now(),
-            );
+    pub fn waiting_for_output(&self) -> bool {
+        self.call.streaming && self.call.first_token_ms.is_none()
+    }
+
+    pub fn first_output(&mut self) {
+        self.call
+            .first_token_ms
+            .get_or_insert_with(|| self.start.elapsed().as_millis() as i64);
+    }
+
+    pub async fn finish(mut self, status: StatusCode) {
+        self.call.status = Some(status.as_u16());
+        self.complete(if status.is_success() {
+            "success"
+        } else {
+            "error"
         })
         .await;
     }
 
+    pub async fn complete(mut self, outcome: &'static str) {
+        if let Some(write) = self.submit(outcome) {
+            let _ = write.await;
+        }
+    }
+
+    fn submit(&mut self, outcome: &'static str) -> Option<JoinHandle<()>> {
+        let dashboard = self.dashboard.take()?;
+        let mut call = std::mem::take(&mut self.call);
+        let at = Instant::now();
+        call.duration_ms = at.duration_since(self.start).as_millis() as i64;
+        call.completed_ms = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+        call.outcome = outcome;
+        Some(spawn_blocking(move || {
+            dashboard.history.lock().unwrap().record(call, at)
+        }))
+    }
+
     // Unprefixed chat bypasses translation. Inspect a bounded copy without delaying or
     // changing a single upstream chunk, even when the upstream sends invalid data.
-    pub fn passthrough(self, response: reqwest::Response, stream: bool) -> Body {
+    pub fn passthrough(mut self, response: reqwest::Response, stream: bool) -> Body {
+        self.body(response.status(), stream);
         let state = (response, self, ChatCapture::default());
         Body::from_stream(try_unfold(
             state,
@@ -251,16 +240,15 @@ impl Tracker {
                     capture.push(&chunk, stream, &mut tracker);
                     return Ok::<_, reqwest::Error>(Some((chunk, (response, tracker, capture))));
                 }
-                if capture.failed {
-                    return Ok(None);
-                }
-                let success = if stream {
-                    capture.done && capture.buffer.is_empty()
-                } else {
-                    tracker.observe(&capture.buffer)
-                };
-                if success {
-                    tracker.finish().await;
+                if let Some(outcome) = capture.failure {
+                    tracker.complete(outcome).await;
+                } else if !stream {
+                    let success = tracker.observe(&capture.buffer);
+                    tracker
+                        .complete(if success { "success" } else { "error" })
+                        .await;
+                } else if capture.done && capture.buffer.is_empty() {
+                    tracker.complete("success").await;
                 }
                 Ok(None)
             },
@@ -268,22 +256,30 @@ impl Tracker {
     }
 }
 
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        // Client cancellation, upstream read failures and truncated streams bypass
+        // normal EOF. A completed tracker has already surrendered its dashboard.
+        self.submit("interrupted");
+    }
+}
+
 #[derive(Default)]
 struct ChatCapture {
     buffer: Vec<u8>,
-    failed: bool,
+    failure: Option<&'static str>,
     done: bool,
     cr: bool,
 }
 
 impl ChatCapture {
     fn push(&mut self, chunk: &[u8], stream: bool, tracker: &mut Tracker) {
-        if self.failed {
+        if self.failure.is_some() {
             return;
         }
         if !stream {
             if self.buffer.len() + chunk.len() > crate::translate::LIMIT {
-                self.failed = true;
+                self.failure = Some("unverified");
             } else {
                 self.buffer.extend_from_slice(chunk);
             }
@@ -311,55 +307,20 @@ impl ChatCapture {
                 match data.trim_ascii() {
                     b"" => (),
                     b"[DONE]" => self.done = true,
-                    json => self.failed |= !tracker.observe(json),
+                    json => {
+                        if !tracker.observe(json) {
+                            self.failure = Some("error");
+                            return;
+                        }
+                    }
                 }
                 self.buffer.clear();
             } else if self.buffer.len() < crate::translate::LIMIT {
                 self.buffer.push(if newline { b'\n' } else { byte });
             } else {
-                self.failed = true;
+                self.failure = Some("unverified");
                 return;
             }
         }
     }
-}
-
-#[test]
-fn sessions_span_midnight_but_not_thirty_idle_minutes() {
-    let directory = std::env::temp_dir().join(format!("omlx-{}", rand::random::<u64>()));
-    fs::create_dir(&directory).unwrap();
-    let open = || {
-        Dashboard::open(UsageConfig {
-            directory: directory.clone(),
-            password: String::new(),
-        })
-    };
-    let mut history = open().unwrap().history.into_inner().unwrap();
-    assert!(open().is_err());
-    let day = Date::parse("2024-02-28", &Iso8601::DATE).unwrap();
-    let next = day.next_day().unwrap();
-    let at = Instant::now();
-    history.record("model".into(), Some(11), day, at);
-    history.record(
-        "model".into(),
-        Some(0),
-        next,
-        at + Duration::from_secs(1799),
-    );
-    history.record("model".into(), None, next, at + Duration::from_secs(3599));
-    drop(history);
-    let history = open().unwrap().history.into_inner().unwrap();
-    assert_eq!(history.days["2024-02-28"]["model"].sessions, 1);
-    let counts = &history.days["2024-02-29"]["model"];
-    assert_eq!(
-        (
-            counts.sessions,
-            counts.requests,
-            counts.tokens,
-            counts.missing
-        ),
-        (1, 2, 0, 1)
-    );
-    drop(history);
-    fs::remove_dir_all(directory).unwrap();
 }

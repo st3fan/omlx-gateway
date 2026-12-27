@@ -180,7 +180,9 @@ fn mock_completion(
             if request["test"] == "usage" {
                 let report =
                     "data: {\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2}}\r\n\r\n";
-                tx.send(Ok(format!("{report}{report}{DONE}")))
+                let delta =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"private-output\"}}]}\n\n";
+                tx.send(Ok(format!("{delta}{report}{report}{DONE}")))
                     .await
                     .unwrap();
                 return;
@@ -418,6 +420,10 @@ async fn dashboard(client: &Client, base: &str) -> Value {
         OPERATOR,
         "private-input",
         "private-error",
+        "private-output",
+        "private-invalid-id",
+        "completed_ms",
+        "first_token_ms",
         "</script><b>",
     ] {
         assert!(!html.contains(private));
@@ -435,6 +441,9 @@ async fn private_usage_counts_only_complete_inference_and_recovers_failed_writes
         password: OPERATOR.into(),
     };
     let f = Fixture::configured([None, Some("Studio")], Some(config)).await;
+    let db_path = directory.join("usage.db");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    assert_eq!(dashboard(&f.client, &f.base).await["days"], json!({}));
     let home = || f.client.get(&f.base);
     for request in [
         home(),
@@ -465,6 +474,34 @@ async fn private_usage_counts_only_complete_inference_and_recovers_failed_writes
         401
     );
     assert_eq!(f.models().send().await.unwrap().status(), 200);
+    assert_eq!(
+        f.chat()
+            .body("private-input")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        f.chat()
+            .query(&[("secret", "private-query")])
+            .json(&json!({"model":"private-invalid-id"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        f.chat()
+            .json(&json!({"model":"small","test":"failure"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        502
+    );
     for id in ["small", "Studio/big"] {
         let mut stream = f
             .chat()
@@ -499,7 +536,9 @@ async fn private_usage_counts_only_complete_inference_and_recovers_failed_writes
     let object = RESPONSE
         .replace('\n', "")
         .replace("completed", "incomplete");
-    let end = format!("data: {{\"type\":\"response.incomplete\",\"response\":{object}}}\n\n");
+    let delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"private-output\"}\n\n";
+    let end =
+        format!("{delta}data: {{\"type\":\"response.incomplete\",\"response\":{object}}}\n\n");
     let mut stream = f
         .responses()
         .json(&json!({"model":"small","stream":true,"events":end}))
@@ -545,8 +584,11 @@ async fn private_usage_counts_only_complete_inference_and_recovers_failed_writes
             (id):{"sessions":1,"requests":1,"tokens":0,"missing":1}
         })
     );
-    let saved = directory.with_extension("saved");
-    std::fs::rename(&directory, &saved).unwrap();
+    for (window, slot) in [("1h", "59"), ("24h", "23"), ("7d", "167")] {
+        assert_eq!(before["recent"][window][slot], before["days"][day]);
+    }
+    // A second SQLite writer can hold a lock without preventing dashboard reads.
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
     for unsaved in [true, false] {
         let reply = f
             .embeddings()
@@ -558,18 +600,90 @@ async fn private_usage_counts_only_complete_inference_and_recovers_failed_writes
         let snapshot = dashboard(&f.client, &f.base).await;
         assert_eq!(snapshot["unsaved"], unsaved);
         if unsaved {
-            std::fs::rename(&saved, &directory).unwrap();
+            db.execute_batch("ROLLBACK").unwrap();
         }
     }
-    let stored: Value = serde_json::from_slice(
-        &std::fs::read(directory.join(format!("usage-{day}.json"))).unwrap(),
-    )
-    .unwrap();
     assert_eq!(
-        stored["Studio/embed"],
+        dashboard(&f.client, &f.base).await["days"][day]["Studio/embed"],
         json!({"sessions":1,"requests":2,"tokens":6,"missing":0})
     );
-    assert_eq!(stored, dashboard(&f.client, &f.base).await["days"][day]);
+    let count = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM calls"), 13);
+    assert_eq!(
+        count("SELECT count(*) FROM calls WHERE model IS NULL AND status IN (200,400,404)"),
+        3
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM calls WHERE model='small' AND status=502 AND outcome='error'"),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM calls WHERE status=200 AND outcome='error' AND session_start=0"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM calls WHERE status=200 AND outcome='unverified' AND session_start=0"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM calls WHERE streaming AND first_token_ms BETWEEN 0 AND duration_ms AND outcome='success'"
+        ),
+        3
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM calls WHERE endpoint='/v1/chat/completions' AND input_tokens=11 AND output_tokens=2 AND total_tokens=13"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM calls WHERE endpoint='/v1/responses' AND input_tokens=7 AND output_tokens=5 AND total_tokens=12"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM calls WHERE endpoint='/v1/embeddings' AND input_tokens=3 AND output_tokens IS NULL AND first_token_ms IS NULL"
+        ),
+        2
+    );
+    let mut cancelled = f
+        .text()
+        .json(&json!({"model":"Studio/big","prompt":"private-input","stream":true,"test":"cancel"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(cancelled.chunk().await.unwrap().is_some());
+    drop(cancelled);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        f.finish.notified().await;
+        while count("SELECT count(*) FROM calls WHERE streaming AND status=200 AND outcome='interrupted' AND session_start=0") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(count("SELECT count(*) FROM calls"), 14);
+    let contents = std::fs::read(db_path).unwrap();
+    for private in [
+        KEY,
+        FIRST,
+        SECOND,
+        OPERATOR,
+        "private-",
+        "-1.20e-2",
+        "127.0.0.1",
+    ] {
+        assert!(
+            !contents
+                .windows(private.len())
+                .any(|s| s == private.as_bytes())
+        );
+    }
     std::fs::remove_dir_all(directory).unwrap();
 }
 

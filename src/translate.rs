@@ -312,8 +312,11 @@ pub fn stream(
     response: Response,
     id: Option<&str>,
     kind: Inference,
-    tracker: Option<crate::usage::Tracker>,
+    mut tracker: Option<crate::usage::Tracker>,
 ) -> Body {
+    if let Some(t) = &mut tracker {
+        t.body(response.status(), true);
+    }
     let events = Events {
         response,
         tracker,
@@ -347,7 +350,7 @@ impl Events {
                     if self.finished
                         && let Some(tracker) = self.tracker
                     {
-                        tracker.finish().await;
+                        tracker.complete("success").await;
                     }
                     return Ok(None);
                 };
@@ -419,6 +422,19 @@ impl Events {
                 return Err(INVALID);
             }
             self.finished = matches!(kind, "response.completed" | "response.incomplete");
+            if let Some(tracker) = &mut self.tracker
+                && tracker.waiting_for_output()
+                && matches!(
+                    kind,
+                    "response.output_text.delta"
+                        | "response.function_call_arguments.delta"
+                        | "response.reasoning_text.delta"
+                )
+                && let Some(value) = crate::parse_object::<serde_json::Value>(&data)
+                && value["delta"].as_str().is_some_and(|s| !s.is_empty())
+            {
+                tracker.first_output();
+            }
             if self.finished
                 || matches!(kind, "response.created" | "response.in_progress")
                 || frame.response.is_some()

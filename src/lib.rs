@@ -8,7 +8,7 @@ pub use usage::UsageConfig;
 use std::{sync::Arc, time::Instant};
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, MatchedPath, Request, State, rejection::BytesRejection},
     http::{
@@ -110,7 +110,14 @@ pub async fn gateway_with_usage(
         {
             return Err("set GATEWAY_DASHBOARD_PASSWORD to a strong password distinct from all API keys (generate with openssl rand -hex 32)".into());
         }
-        Some(Arc::new(usage::Dashboard::open(config).map_err(|_| "cannot open GATEWAY_USAGE_DIR: check permissions, exclusive access and history files")?))
+        let dashboard = tokio::task::spawn_blocking(move || usage::Dashboard::open(config))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(
+                "cannot open GATEWAY_USAGE_DIR: check permissions, exclusive access and usage.db",
+            )?;
+        Some(Arc::new(dashboard))
     } else {
         None
     };
@@ -161,7 +168,12 @@ fn authorized(headers: &HeaderMap, scheme: &str, expected: &str) -> bool {
         && headers.next().is_none()
 }
 
-async fn authenticate(State(gateway): State<Arc<Gateway>>, req: Request, next: Next) -> Response {
+async fn authenticate(
+    State(gateway): State<Arc<Gateway>>,
+    path: MatchedPath,
+    mut req: Request,
+    next: Next,
+) -> Response {
     if !authorized(req.headers(), "Bearer", &gateway.key) {
         return (
             [(WWW_AUTHENTICATE, "Bearer")],
@@ -169,7 +181,18 @@ async fn authenticate(State(gateway): State<Arc<Gateway>>, req: Request, next: N
         )
             .into_response();
     }
-    next.run(req).await
+    let Some(dashboard) = &gateway.usage else {
+        return next.run(req).await;
+    };
+    // A routed inference takes ownership through the end of its body. Discovery and
+    // early rejections finish here, without ever recording a client-supplied model.
+    let pending = usage::Pending::new(dashboard.clone(), path);
+    req.extensions_mut().insert(pending.clone());
+    let response = next.run(req).await;
+    if let Some(tracker) = pending.take() {
+        tracker.finish(response.status()).await;
+    }
+    response
 }
 
 async fn models_list(
@@ -190,6 +213,7 @@ fn parse_object<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Option<T> {
 async fn infer(
     State(gateway): State<Arc<Gateway>>,
     path: MatchedPath,
+    pending: Option<Extension<usage::Pending>>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let body = match body {
@@ -217,6 +241,10 @@ async fn infer(
     let Some(route) = snapshot.into_route(&model, embedding) else {
         return error(StatusCode::NOT_FOUND, "Unknown or ambiguous model");
     };
+    let mut tracker = pending.and_then(|p| p.take());
+    if let Some(t) = &mut tracker {
+        t.routed(&model);
+    }
     let backend = &gateway.backends[route.index];
     let mut url = backend.origin.clone();
     url.set_path(path.as_str());
@@ -233,11 +261,10 @@ async fn infer(
         .send()
         .await;
     let public_id = (embedding || route.original.is_some()).then_some(model.as_str());
-    let tracker = gateway
-        .usage
-        .as_ref()
-        .map(|usage| usage::Tracker::new(usage.clone(), model.clone()));
-    let mut response = relay(upstream, public_id, kind, tracker).await;
+    let mut response = relay(upstream, public_id, kind, &mut tracker).await;
+    if let Some(tracker) = tracker {
+        tracker.finish(response.status()).await;
+    }
     if matches!(kind, Inference::Chat | Inference::Text) {
         response.extensions_mut().insert(Routed {
             model,
@@ -251,7 +278,7 @@ async fn relay(
     upstream: Result<reqwest::Response, reqwest::Error>,
     public_id: Option<&str>,
     kind: Inference,
-    tracker: Option<usage::Tracker>,
+    tracker: &mut Option<usage::Tracker>,
 ) -> Response {
     let response = match upstream {
         Ok(r) => r,
@@ -276,20 +303,20 @@ async fn relay(
         (Inference::Chat | Inference::Text, Some("text/event-stream")) => "text/event-stream",
         _ => return error(StatusCode::BAD_GATEWAY, "Unexpected upstream response"),
     };
+    let stream = content_type == "text/event-stream";
     // Even unprefixed requests can fail after an HTTP 200 keepalive.
     let body = if matches!(kind, Inference::Chat) && public_id.is_none() {
-        match tracker {
-            Some(tracker) => tracker.passthrough(response, content_type == "text/event-stream"),
+        match tracker.take() {
+            Some(tracker) => tracker.passthrough(response, stream),
             None => Body::from_stream(response.bytes_stream()),
         }
-    } else if content_type == "text/event-stream" {
-        translate::stream(response, public_id, kind, tracker)
+    } else if stream {
+        translate::stream(response, public_id, kind, tracker.take())
     } else {
         match translate::json_response(response, public_id, kind).await {
             Some(bytes) => {
-                if let Some(mut tracker) = tracker {
+                if let Some(tracker) = tracker {
                     tracker.observe(&bytes);
-                    tracker.finish().await;
                 }
                 Body::from(bytes)
             }

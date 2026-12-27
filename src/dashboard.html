@@ -321,6 +321,12 @@
         color: var(--muted);
         font-size: 13px;
       }
+      #range,
+      #when,
+      #tip strong,
+      .detail .extra {
+        text-wrap: balance;
+      }
       .activity h2 {
         font-size: 16px;
       }
@@ -427,6 +433,10 @@
         align-items: flex-end;
         min-width: 0;
       }
+      .bars.dense {
+        /* Leave room for all 168 hourly bars, even on narrow screens. */
+        gap: clamp(0px, 0.25vw - 1px, 2px);
+      }
       .bars i {
         background: var(--plot);
         width: 100%;
@@ -445,6 +455,7 @@
         display: flex;
         justify-content: space-between;
         margin-top: 9px;
+        text-align: center;
       }
       .breakdown {
         margin: 29px 0 9px;
@@ -453,10 +464,24 @@
       .breakdown .row {
         gap: 8px;
       }
+      .step {
+        min-width: 36px;
+        height: 38px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--surface);
+        color: var(--accent);
+        font-size: 22px;
+      }
+      .step:disabled {
+        color: var(--neutral);
+        cursor: default;
+      }
       #clear {
         font-size: 13px;
         color: var(--accent);
         padding: 5px;
+        white-space: nowrap;
       }
       table {
         width: 100%;
@@ -595,6 +620,7 @@
         font-size: 12px;
         width: max-content;
         min-width: 190px;
+        max-width: calc(100vw - 12px);
       }
       #tip .row {
         margin-top: 4px;
@@ -808,6 +834,9 @@
         th button {
           gap: 1px;
         }
+        tr {
+          grid-template-columns: 36% 21% 24% 19%;
+        }
         td {
           font-size: 12px;
         }
@@ -956,6 +985,9 @@
           </label>
           <label class="pick">
             <select id="period" aria-label="Time period">
+              <option value="1h">Last hour</option>
+              <option value="24h">Last 24 hours</option>
+              <option value="7d">Last 7 days</option>
               <option value="30">Last 30 days</option>
               <option value="90">Last 90 days</option>
             </select>
@@ -963,7 +995,8 @@
         </div>
       </div>
       <p id="unsaved" hidden role="alert">
-        Some usage could not be saved to the local volume. History may be incomplete.
+        Some usage could not be saved to the local volume and may be missing from the charts. The gateway
+        will retry on the next API call.
       </p>
       <section class="report" aria-label="Usage history">
         <div class="metrics" role="group" aria-label="Chart metric"></div>
@@ -973,11 +1006,7 @@
             <h2 id="title"></h2>
             <div id="range" class="caption"></div>
           </div>
-          <div
-            id="plot"
-            role="group"
-            aria-label="Daily usage. Use the arrow keys to move by day or week. Select a day to see its breakdown."
-          ></div>
+          <div id="plot" role="group"></div>
           <div class="row detail">
             <div id="stat"></div>
             <div class="legend"></div>
@@ -988,11 +1017,13 @@
         <div class="row breakdown">
           <h2>Usage by model</h2>
           <div class="row">
+            <button class="step" id="prev" hidden>‹</button>
             <span id="when" class="caption" aria-live="polite"></span>
-            <button id="clear" hidden>Clear day</button>
+            <button class="step" id="next" hidden>›</button>
+            <button id="clear" hidden></button>
           </div>
         </div>
-        <p id="empty" hidden>No usage recorded yet. Reload after a successful request.</p>
+        <p id="empty" hidden>No usage recorded yet. Reload after a successful inference.</p>
         <table>
           <thead>
             <tr>
@@ -1008,23 +1039,29 @@
       </section>
       <footer>
         <div class="row">
-          <div class="source">Local volume · Daily totals only</div>
+          <div class="source">Local volume · SQLite call history</div>
           <span>UTC</span>
         </div>
         <details>
           <summary>How usage is counted</summary>
           <p>
+            Only successful inferences count toward chart totals. Each counts once, including a completed
+            stream, a batch of embeddings or an incomplete Responses result. Errors, interrupted streams and
+            model discovery don’t count.
+          </p>
+          <p>
             Each public model ID counts separately, including aliases. All clients share an estimated session.
-            It starts on the first successful request after a restart or after 30 minutes of inactivity on
-            that model, and counts on the UTC day it starts.
+            It starts on the first successful inference after a restart or after 30 minutes of inactivity on
+            that model, and counts when it starts.
           </p>
           <p>
-            Each successful inference counts once, including a completed stream, a batch of embeddings or an
-            incomplete Responses result. Errors, interrupted streams and model discovery don’t count.
+            The last hour, 24 hours and 7 days end when you load the page. Each bar includes activity after
+            its start time through its end time. Longer periods use UTC calendar days.
           </p>
+          <p>Tokens include only reported input and output. Missing usage is unknown, not zero.</p>
           <p>
-            Tokens include only reported input and output. Missing usage is unknown, not zero. The local
-            volume stores daily totals, not prompts, replies, keys or client identifiers.
+            The gateway keeps operational metadata for every authenticated API call indefinitely in SQLite
+            on the local volume. It stores no request or response content, keys or client identifiers.
           </p>
         </details>
       </footer>
@@ -1035,7 +1072,7 @@
     <script>
       const $ = (s) => document.querySelector(s),
         $$ = (s) => [...document.querySelectorAll(s)];
-      const { today, unsaved, days: historyDays } = JSON.parse($("#history").textContent);
+      const { today, now, unsaved, days: historyDays, recent } = JSON.parse($("#history").textContent);
       const currentYear = today.slice(0, 4);
       const years = new Set([currentYear]);
       const ids = new Set();
@@ -1073,12 +1110,18 @@
         day: "numeric",
         year: "numeric",
       }).format;
-      const state = { model: -1, period: currentYear, metric: "requests", day: null, dark: true };
-      const yearly = () => state.period.length === 4;
+      const state = { model: -1, period: currentYear, metric: "requests", selected: null, dark: true };
+      const yearly = () => years.has(state.period);
       const narrow = matchMedia("(max-width:620px)");
       const zero = { sessions: 0, requests: 0, tokens: 0, missing: 0 };
       const dayMs = 86400000;
-      let days = [],
+      const rolling = {
+        "1h": { slots: 60, step: 60000, unit: "minute", trend: "Per-minute" },
+        "24h": { slots: 24, step: 3600000, unit: "hour", trend: "Hourly" },
+        "7d": { slots: 168, step: 3600000, unit: "hour", trend: "Hourly" },
+      };
+      let interval,
+        buckets = [],
         rows = [],
         items = [];
 
@@ -1093,24 +1136,46 @@
         return total;
       }
 
-      // Only expand the selected UTC period. Keep days without requests in the chart.
+      // Keep empty buckets in the chart. Rolling windows end at the server snapshot,
+      // not at the client's clock or the nearest minute/hour boundary.
       function loadPeriod() {
-        const year = yearly();
-        const end = Date.parse(year && state.period !== currentYear ? `${state.period}-12-31` : today);
-        const start = year ? Date.parse(`${state.period}-01-01`) : end - (Number(state.period) - 1) * dayMs;
-        days = [];
-        for (let time = start; time <= end; time += dayMs) {
-          const d = new Date(time);
-          const usage = historyDays[d.toISOString().slice(0, 10)] ?? {};
-          days.push({ d, usage });
+        interval = rolling[state.period] ?? { unit: "day", trend: "Daily" };
+        const { slots, step } = interval;
+        if (slots) {
+          buckets = Array.from({ length: slots }, (_, i) => ({
+            d: new Date(now - (slots - i) * step),
+            usage: recent[state.period]?.[i] ?? {},
+          }));
+        } else {
+          const year = yearly();
+          const end = Date.parse(year && state.period !== currentYear ? `${state.period}-12-31` : today);
+          const start = year ? Date.parse(`${state.period}-01-01`) : end - (Number(state.period) - 1) * dayMs;
+          buckets = [];
+          for (let time = start; time <= end; time += dayMs) {
+            const d = new Date(time);
+            const usage = historyDays[d.toISOString().slice(0, 10)] ?? {};
+            buckets.push({ d, usage });
+          }
         }
         items = [];
         models.forEach((id, i) => {
           if (state.model !== -1 && state.model !== i) return;
-          const values = days.map(({ usage }) => (Object.hasOwn(usage, id) ? usage[id] : zero));
+          const values = buckets.map(({ usage }) => (Object.hasOwn(usage, id) ? usage[id] : zero));
           items.push({ i, values, total: sum(values) });
         });
-        rows = days.map((_, i) => sum(items.map((item) => item.values[i])));
+        rows = buckets.map((_, i) => sum(items.map((item) => item.values[i])));
+      }
+
+      function timeRange(start, end) {
+        const stamp = start.getUTCFullYear() === end.getUTCFullYear() ? date : fullDate;
+        const clock = (d) => d.toISOString().slice(11, 16);
+        const nextDate = stamp(start) === stamp(end) ? "" : stamp(end) + " ";
+        return `${stamp(start)} ${clock(start)} – ${nextDate}${clock(end)} UTC`;
+      }
+
+      function bucketLabel(i) {
+        const start = buckets[i].d;
+        return interval.slots ? timeRange(start, new Date(+start + interval.step)) : fullDate(start);
       }
 
       // A reported zero is different from no reported usage, even within a partial total.
@@ -1130,7 +1195,7 @@
         return `${format(counts[metric])} ${unit}` + (partial ? " (incomplete)" : "");
       }
 
-      const weekly = () => yearly() && days.length > 7;
+      const weekly = () => yearly() && buckets.length > 7;
 
       function trend(values, metric) {
         const step = weekly() ? 7 : 1;
@@ -1152,7 +1217,7 @@
         return `<svg aria-hidden="true" viewBox="0 0 120 32" preserveAspectRatio="none"><path d="${path}" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg>`;
       }
 
-      function dayButton(i, max) {
+      function bucketButton(i, max) {
         const counts = rows[i];
         const value = counts[state.metric];
         const level = value ? Math.ceil(5 * Math.sqrt(value / max)) : 0;
@@ -1160,9 +1225,9 @@
         const label = metrics.map((key) => describe(counts, key)).join(", ");
         const bar = yearly() ? "" : `<i style="height:${(value / max) * 100}%"></i>`;
         return `<button data-day="${i}" class="${yearly() ? "day" : "bar"}${incomplete ? " incomplete" : ""}"
-    style="--v:var(--${colors[level]})" aria-pressed="${state.day === i}"
-    aria-label="${fullDate(days[i].d)}: ${label}"
-    tabindex="${i === (state.day ?? rows.length - 1) ? 0 : -1}">${bar}</button>`;
+    style="--v:var(--${colors[level]})" aria-pressed="${state.selected === i}"
+    aria-label="${bucketLabel(i)}: ${label}"
+    tabindex="${i === (state.selected ?? rows.length - 1) ? 0 : -1}">${bar}</button>`;
       }
 
       function calendar(start, end, offset, max) {
@@ -1171,11 +1236,11 @@
           grid = "";
         for (let i = Math.max(0, start * 7 - offset); i < Math.min(rows.length, end * 7 - offset); i++) {
           const col = Math.floor((i + offset) / 7) - start;
-          const d = days[i].d;
+          const d = buckets[i].d;
           if ((d.getUTCDate() === 1 || i === start * 7 - offset) && weeks - col >= 3) {
             months += `<span style="grid-column:${col + 1};grid-row:1">${d.toLocaleDateString("en-US", { month: "short", timeZone: "UTC" })}</span>`;
           }
-          grid += dayButton(i, max);
+          grid += bucketButton(i, max);
         }
         if (!grid) return "";
         return `<div class="block" style="--weeks:${weeks}"><div class="months">${months}</div>
@@ -1188,12 +1253,19 @@
           vals = rows.map((row) => row[metric]);
         const peak = vals.indexOf(Math.max(...vals));
         const max = Math.max(1, vals[peak]);
-        const first = days[0].d,
-          last = days.at(-1).d;
+        const first = buckets[0].d,
+          last = interval.slots ? new Date(now) : buckets.at(-1).d;
         const incomplete = metric === "tokens" && totals.missing;
-        $("#title").textContent = incomplete ? "Daily reported tokens" : "Daily " + metric;
-        $("#range").textContent =
-          days.length === 1
+        const title = interval.slots
+          ? `${incomplete ? "Reported tokens" : labels[metric]} per ${interval.unit}`
+          : "Daily " + (incomplete ? "reported tokens" : metric);
+        $("#title").textContent = title;
+        const move = yearly() ? "day or week" : interval.unit;
+        const article = interval.unit === "hour" ? "an" : "a";
+        plot.ariaLabel = `${title}. Use the arrow keys to move by ${move}. Select ${article} ${interval.unit} to see its breakdown.`;
+        $("#range").textContent = interval.slots
+          ? timeRange(first, last)
+          : buckets.length === 1
             ? fullDate(first)
             : (first.getUTCFullYear() === last.getUTCFullYear() ? date(first) : fullDate(first)) +
               " – " +
@@ -1215,18 +1287,28 @@
           const unit = Math.max(1, 10 ** Math.floor(Math.log10(max / 3)));
           const tick = Math.ceil(max / (3 * unit)) * unit;
           const ticks = [3, 2, 1, 0].map((n) => `<span>${short(n * tick)}</span>`).join("");
-          const bars = vals.map((_, i) => dayButton(i, 3 * tick)).join("");
+          const bars = vals.map((_, i) => bucketButton(i, 3 * tick)).join("");
           const axis = [0, 0.25, 0.5, 0.75, 1]
-            .map((x) => `<span>${date(days[Math.round(x * (days.length - 1))].d)}</span>`)
+            .map((x) => {
+              if (!interval.slots) {
+                const i = Math.round(x * (buckets.length - 1));
+                return `<span>${date(buckets[i].d)}</span>`;
+              }
+              const d = new Date(+first + x * (last - first));
+              const day = date(first) === date(last) ? "" : date(d) + "<br>";
+              return `<span>${day}${d.toISOString().slice(11, 16)}</span>`;
+            })
             .join("");
-          plot.innerHTML = `<div class="scaled"><div class="ticks">${ticks}</div><div class="bars">${bars}</div><div class="axis">${axis}</div></div>`;
+          const dense = state.period === "7d" ? " dense" : "";
+          plot.innerHTML = `<div class="scaled"><div class="ticks">${ticks}</div><div class="bars${dense}">${bars}</div><div class="axis">${axis}</div></div>`;
           $(".legend").textContent = "";
         }
         const active = vals.filter(Boolean).length;
-        const unit = `day${active === 1 ? "" : "s"}`;
+        const unit = `${interval.unit}${active === 1 ? "" : "s"}`;
         const activity = incomplete ? `${unit} with positive reported tokens` : `active ${unit}`;
+        const when = interval.slots ? bucketLabel(peak) : date(buckets[peak].d);
         const busiest = vals[peak]
-          ? `<span class="extra"><span class="separator"> &nbsp;·&nbsp; </span>Busiest day: <b>${date(days[peak].d)}</b> · ${describe(rows[peak], metric, short)}</span>`
+          ? `<span class="extra"><span class="separator"> &nbsp;·&nbsp; </span>Busiest ${interval.unit}: <b>${when}</b> · ${describe(rows[peak], metric, short)}</span>`
           : "";
         $("#stat").innerHTML = `<b>${active}</b> ${activity}${busiest}`;
       }
@@ -1251,10 +1333,16 @@
 
       function table() {
         const metric = state.metric,
-          selected = state.day !== null;
-        $("#when").textContent = selected ? fullDate(days[state.day].d) : "";
+          selected = state.selected !== null;
+        $("#when").textContent = selected ? bucketLabel(state.selected) : "";
+        $("#prev").hidden = $("#next").hidden = !selected || !narrow.matches || !interval.slots;
+        $("#prev").disabled = state.selected === 0;
+        $("#next").disabled = state.selected === buckets.length - 1;
+        $("#prev").ariaLabel = `Previous ${interval.unit}`;
+        $("#next").ariaLabel = `Next ${interval.unit}`;
         $("#clear").hidden = !selected;
-        const countsFor = (item) => (selected ? item.values[state.day] : item.total);
+        $("#clear").textContent = narrow.matches && interval.slots ? "Clear" : `Clear ${interval.unit}`;
+        const countsFor = (item) => (selected ? item.values[state.selected] : item.total);
         const rank = (item) => (unknown(countsFor(item), metric) ? -1 : countsFor(item)[metric]);
         const ranked = items.slice().sort((a, b) => rank(b) - rank(a));
         const largest = ranked.length ? Math.max(1, rank(ranked[0])) : 1;
@@ -1264,9 +1352,9 @@
           if (key === metric) button.parentElement.setAttribute("aria-sort", "descending");
           else button.parentElement.removeAttribute("aria-sort");
         });
-        const day = rows[state.day];
-        const shareLabel = metric === "tokens" && day?.missing ? "Reported share" : "Share";
-        $("#trend").textContent = selected ? shareLabel : (weekly() ? "Weekly" : "Daily") + " trend";
+        const bucket = rows[state.selected];
+        const shareLabel = metric === "tokens" && bucket?.missing ? "Reported share" : "Share";
+        $("#trend").textContent = selected ? shareLabel : (weekly() ? "Weekly" : interval.trend) + " trend";
         const body = $("tbody");
         body.replaceChildren();
         for (const item of ranked) {
@@ -1289,8 +1377,8 @@
           if (selected) {
             last.dataset.label = shareLabel;
             last.textContent =
-              day[metric] && !unknown(counts, metric)
-                ? Math.round((100 * counts[metric]) / day[metric]) + "%"
+              bucket[metric] && !unknown(counts, metric)
+                ? Math.round((100 * counts[metric]) / bucket[metric]) + "%"
                 : "—";
           } else {
             last.innerHTML = unknown(counts, metric) ? "—" : trend(item.values, metric);
@@ -1305,7 +1393,7 @@
         $("#missing").hidden = !totals.missing;
         $("#missing").textContent =
           `Token usage missing for ${fmt(totals.missing)} ${totals.missing === 1 ? "request" : "requests"}. * Incomplete total · — Unknown` +
-          (state.metric === "tokens" ? " · Stripes mark incomplete days." : "");
+          (state.metric === "tokens" ? ` · Stripes mark incomplete ${interval.unit}s.` : "");
         $$(".metric").forEach((el, k) => {
           const key = metrics[k];
           el.setAttribute("aria-pressed", state.metric === key);
@@ -1316,12 +1404,12 @@
         chart(totals);
         table();
       }
-      function readDay(el) {
+      function readBucket(el) {
         const i = +el.dataset.day,
           t = $("#tip"),
           r = el.getBoundingClientRect();
         t.innerHTML =
-          `<strong>${fullDate(days[i].d)}</strong>` +
+          `<strong>${bucketLabel(i)}</strong>` +
           metrics
             .map(
               (key) =>
@@ -1334,9 +1422,9 @@
           "px";
         t.style.top = (r.top > t.offsetHeight + 12 ? r.top - t.offsetHeight - 9 : r.bottom + 9) + "px";
       }
-      function selectDay(i) {
-        state.day = state.day === i ? null : i;
-        $$("[data-day]").forEach((el) => el.setAttribute("aria-pressed", +el.dataset.day === state.day));
+      function selectBucket(i) {
+        state.selected = state.selected === i ? null : i;
+        $$("[data-day]").forEach((el) => el.setAttribute("aria-pressed", +el.dataset.day === state.selected));
         $("#tip").hidden = true;
         table();
       }
@@ -1375,7 +1463,7 @@
       };
       $("#period").onchange = (e) => {
         state.period = e.target.value;
-        state.day = null;
+        state.selected = null;
         render();
       };
       metrics.forEach((key, i) => {
@@ -1398,13 +1486,15 @@
         if ($(".metrics").getBoundingClientRect().top < 0) $(".intro").scrollIntoView({ block: "start" });
       };
       $("#clear").onclick = () => {
-        selectDay(null);
+        selectBucket(null);
         plot.querySelector('[tabindex="0"]').focus();
       };
+      $("#prev").onclick = () => selectBucket(state.selected - 1);
+      $("#next").onclick = () => selectBucket(state.selected + 1);
       const plot = $("#plot");
       plot.onpointerover = (e) => {
         const el = e.target.closest("[data-day]");
-        if (el && e.pointerType !== "touch") readDay(el);
+        if (el && e.pointerType !== "touch") readBucket(el);
       };
       plot.onpointerleave = () => ($("#tip").hidden = true);
       plot.addEventListener("focusout", () => ($("#tip").hidden = true));
@@ -1412,15 +1502,15 @@
         if (!e.target.matches("[data-day]")) return;
         plot.querySelector('[tabindex="0"]').tabIndex = -1;
         e.target.tabIndex = 0;
-        readDay(e.target);
+        readBucket(e.target);
       });
       plot.onclick = (e) => {
         const el = e.target.closest("[data-day]");
-        if (el) selectDay(+el.dataset.day);
+        if (el) selectBucket(+el.dataset.day);
       };
       plot.onkeydown = (e) => {
         if (e.key === "Escape") {
-          selectDay(null);
+          selectBucket(null);
           return;
         }
         const i = +e.target.dataset.day;
@@ -1430,7 +1520,7 @@
           ArrowUp: i - 1,
           ArrowDown: i + 1,
           Home: 0,
-          End: days.length - 1,
+          End: buckets.length - 1,
         }[e.key];
         if (!Number.isInteger(next)) return;
         e.preventDefault();
