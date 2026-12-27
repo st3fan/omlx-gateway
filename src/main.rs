@@ -57,9 +57,27 @@ async fn main() -> Result<(), String> {
             .and_then(|s| s.parse().ok())
             .ok_or("invalid GATEWAY_BIND_ADDR: expected IP:port")?,
     };
-    let (app, summary) = omlx_gateway::gateway(
+    let usage = match (
+        env::var_os("GATEWAY_USAGE_DIR"),
+        env::var_os("GATEWAY_DASHBOARD_PASSWORD"),
+    ) {
+        (None, None) => None,
+        (Some(dir), Some(password)) if !dir.is_empty() => Some(omlx_gateway::UsageConfig {
+            directory: dir.into(),
+            password: password
+                .into_string()
+                .map_err(|_| "invalid GATEWAY_DASHBOARD_PASSWORD")?,
+        }),
+        _ => {
+            return Err(
+                "set both GATEWAY_USAGE_DIR and GATEWAY_DASHBOARD_PASSWORD or neither".into(),
+            );
+        }
+    };
+    let (app, summary) = omlx_gateway::gateway_with_usage(
         &env::var("GATEWAY_API_KEY").unwrap_or_default(),
         upstreams(env::vars_os())?,
+        usage,
     )
     .await?;
     let listener = TcpListener::bind(bind)

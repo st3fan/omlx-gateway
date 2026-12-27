@@ -57,6 +57,8 @@ export OMLX2_PREFIX=MacStudio
 | `OMLX<N>_ALLOW_HTTP` | No | `false` by default. Set `true` to allow plaintext HTTP to any address for this server only. |
 | `OMLX<N>_PREFIX` | No | Case-sensitive label: ASCII letters, digits, `-`, `_` or `.`. Omit to keep original IDs. |
 | `GATEWAY_BIND_ADDR` | No | `IP:port`. Defaults to `127.0.0.1:8080` locally and `0.0.0.0:8080` inside Docker. |
+| `GATEWAY_USAGE_DIR` | No | Existing private writable directory for [daily usage](#model-usage). Requires `GATEWAY_DASHBOARD_PASSWORD`. |
+| `GATEWAY_DASHBOARD_PASSWORD` | No | Separate operator password. Same strength requirements as `GATEWAY_API_KEY`. Requires `GATEWAY_USAGE_DIR`. |
 
 Number servers from `1` without gaps. For one server, omit the `OMLX2_` variables. For more, repeat the pattern and pass the additional variables to Docker or Compose.
 
@@ -138,6 +140,48 @@ Rotate keys every 90 days or sooner if the issuer requires it. **If you suspect 
 2. For an upstream rotation, issue a replacement on that oMLX server and update its `OMLX<N>_API_KEY`. Keep it out of clients.
 3. Restart the gateway with the updated environment or recreate the container (`docker compose up -d --force-recreate`). Restart affected clients. A plain container restart keeps the old environment.
 4. Verify `GET /v1/models` returns `200` with the current gateway key and `401` with a retired gateway key. For a planned upstream rotation, revoke the old key on oMLX and verify discovery still works. Remove retired copies from secret stores.
+
+## Model usage
+
+By default the gateway keeps no usage history and `/` returns `404`. To enable the private homepage, load `GATEWAY_DASHBOARD_PASSWORD` from your secret store. Generate a separate password with `openssl rand -hex 32`. Never reuse the gateway or upstream keys.
+
+For a local build, set the directory before starting the gateway:
+
+```sh
+export GATEWAY_USAGE_DIR="$HOME/.omlx-gateway-usage"
+mkdir -p -m 700 "$GATEWAY_USAGE_DIR"
+```
+
+For Docker, use an image built from this checkout. The `0.6.0` release predates this feature. To try it with the [Compose example](#running-from-docker-compose), save the following as `compose.override.yaml` next to `compose.yaml`, then run `docker compose up -d --build`:
+
+```yaml
+services:
+  gateway:
+    build: .
+    image: omlx-gateway:local
+    environment:
+      GATEWAY_USAGE_DIR: /usage
+      GATEWAY_DASHBOARD_PASSWORD: ${GATEWAY_DASHBOARD_PASSWORD:?set the dashboard password}
+    volumes:
+      - usage:/usage
+volumes:
+  usage:
+```
+
+For `docker run`, add `-e GATEWAY_DASHBOARD_PASSWORD -e GATEWAY_USAGE_DIR=/usage -v omlx-usage:/usage` before the image name. Keep the root filesystem read-only. A fresh named volume inherits the image directory's non-root ownership (UID 65532). A bind mount must already be writable by that user.
+
+Open `http://127.0.0.1:8080/` and sign in as `operator` with the dashboard password. Keep the port on loopback. **HTTP Basic does not encrypt the password.** Do not put it in a URL or expose this page at a public proxy. Inference clients continue to use their bearer key.
+
+Select a metric, model or period, then choose a day to see its breakdown. Reload to get new totals. Each exact public ID has its own history, even after removal from discovery.
+
+- A session starts on the first successful inference after startup or after 30 minutes without a success for that ID. Clients share this estimate. Midnight does not split a session.
+- Each successful reply counts once on its UTC completion day. This includes an embedding batch and a valid `incomplete` Responses result. Streams must finish cleanly with `[DONE]` for chat or text, or a terminal Responses event. Discovery, errors and interrupted streams do not count.
+- Unprefixed chat still passes through unchanged. If a JSON reply or a single stream event exceeds the 4 MiB inspection limit, the gateway cannot verify success and omits that call from usage.
+- Tokens come from the upstream usage report. The gateway never changes the request to get counts. Some streams omit usage. `*` marks a partial total and `—` means unknown.
+
+Use a dedicated local directory for one gateway at a time. It keeps `usage-YYYY-MM-DD.json` files until you remove them, with daily counts only. No prompts, replies, keys, client IDs or per-request timestamps are stored. To prune history, stop the gateway and remove only the days you no longer need. Unset both options to disable collection without deleting history.
+
+The gateway refuses to start with partial configuration, unreadable history or an unavailable directory. If saving fails later, inference continues. The homepage warns about unsaved counts and the gateway retries on the next successful inference. Restarting before recovery loses the unsaved counts.
 
 ## Running Locally
 

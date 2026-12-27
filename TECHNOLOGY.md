@@ -90,7 +90,7 @@ docker build -t omlx-gateway:ci .
 cargo test --locked --test gateway -- --ignored --exact docker_smoke
 ```
 
-The test publishes an ephemeral loopback port and removes the container when it finishes. Keep the test target and name explicit so the live suite stays disabled.
+The test publishes an ephemeral loopback port, recreates the read-only container on the same writable usage volume, and verifies that the operator can read the old counts and add new ones without duplication. It removes the containers and test volume when it finishes. Keep the test target and name explicit so the live suite stays disabled.
 
 ### Live test environment
 

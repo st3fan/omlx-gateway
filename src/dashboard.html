@@ -1,0 +1,1382 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Model usage · oMLX Gateway</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: light-dark(#f8f9fa, #0e1013);
+        --surface: light-dark(#fff, #15181d);
+        --soft: light-dark(#f1f3f5, #1e2228);
+        --line: light-dark(#dfe2e6, #2b3037);
+        --text: light-dark(#16191e, #f3f4f6);
+        --muted: light-dark(#5d6671, #a2aab6);
+        --accent: light-dark(#a63b00, #ff994e);
+        --plot: light-dark(#da580c, #ff8636);
+        --zero: light-dark(#e9ecf0, #292e35);
+        --one: light-dark(#ffdbb6, #613321);
+        --two: light-dark(#ffb572, #a0491d);
+        --three: light-dark(#ff8734, #df641f);
+        --four: light-dark(#d85500, #ff9036);
+        --five: light-dark(#943000, #ffc276);
+        --tint: light-dark(#fff6ed, #211c19);
+        --neutral: light-dark(#818a96, #7d8795);
+        --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font:
+          14px/1.45 -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          system-ui,
+          sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      button,
+      select {
+        font: inherit;
+        color: inherit;
+        cursor: pointer;
+        border: none;
+        background: none;
+        padding: 0;
+      }
+      button:focus-visible,
+      select:focus-visible,
+      summary:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 3px;
+      }
+      svg {
+        display: block;
+        flex: none;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 30px;
+        line-height: 1.2;
+        font-weight: 630;
+        letter-spacing: -1.2px;
+      }
+      h2 {
+        font-size: 17px;
+        letter-spacing: -0.4px;
+        font-weight: 600;
+      }
+      .wrap {
+        width: min(1060px, 92%);
+        margin: auto;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      header {
+        border-bottom: 1px solid var(--line);
+      }
+      header .wrap {
+        height: 66px;
+      }
+      .brand,
+      .tools,
+      .label,
+      .source,
+      .legend,
+      .filters,
+      .footnote {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+      }
+      .brand {
+        font-size: 18px;
+        letter-spacing: -0.55px;
+        font-weight: 620;
+      }
+      .brand svg {
+        width: 31px;
+        height: 33px;
+      }
+      .tools {
+        gap: 18px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      #theme {
+        display: grid;
+        place-items: center;
+        color: var(--muted);
+        width: 34px;
+        height: 34px;
+        border-radius: 7px;
+      }
+      #theme:hover,
+      .pick:hover,
+      summary:hover {
+        color: var(--text);
+        background: var(--soft);
+      }
+      .intro {
+        margin: 33px 0 23px;
+      }
+      .filters {
+        min-width: 0;
+      }
+      .pick {
+        min-width: 0;
+        position: relative;
+        display: flex;
+        align-items: center;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--surface);
+      }
+      .pick svg {
+        position: absolute;
+        pointer-events: none;
+        color: var(--muted);
+        left: 12px;
+      }
+      .pick svg:last-child {
+        left: auto;
+        right: 10px;
+      }
+      select {
+        width: 100%;
+        height: 38px;
+        appearance: none;
+        padding: 0 33px 0 37px;
+        font-size: 13px;
+        font-weight: 520;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        overflow: hidden;
+        border-radius: 7px;
+      }
+      option {
+        background: var(--surface);
+      }
+      .pick:first-child {
+        max-width: 360px;
+      }
+      #model {
+        field-sizing: content;
+        max-width: 100%;
+        min-width: 135px;
+      }
+      #period {
+        width: 172px;
+      }
+      .report {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+      }
+      .metrics {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        border-bottom: 1px solid var(--line);
+      }
+      .metric {
+        position: relative;
+        padding: 21px 26px 19px;
+        text-align: left;
+        min-width: 0;
+        overflow: hidden;
+      }
+      .metric:first-child {
+        border-radius: 13px 0 0;
+      }
+      .metric:last-child {
+        border-radius: 0 13px 0 0;
+      }
+      .metric + .metric {
+        border-left: 1px solid var(--line);
+      }
+      .metric:hover {
+        background: var(--soft);
+      }
+      .metric[aria-pressed="true"] {
+        background: var(--tint);
+        box-shadow: inset 0 -2px var(--plot);
+      }
+      .label {
+        color: var(--muted);
+        font-size: 14px;
+        font-weight: 510;
+        gap: 7px;
+      }
+      .metric[aria-pressed="true"] .label {
+        color: var(--accent);
+      }
+      .number {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        margin-top: 5px;
+        font-size: 32px;
+        font-weight: 580;
+        line-height: 1.25;
+        letter-spacing: -1.1px;
+      }
+      .number svg {
+        width: 36%;
+        height: 34px;
+        color: var(--neutral);
+        flex-shrink: 1;
+        min-width: 0;
+      }
+      .metric[aria-pressed="true"] svg {
+        color: var(--accent);
+      }
+      #unsaved,
+      #missing {
+        color: var(--accent);
+        background: var(--tint);
+        padding: 10px 16px;
+        font-size: 13px;
+      }
+      #unsaved {
+        border: 1px solid var(--accent);
+        border-radius: 8px;
+        margin-bottom: 16px;
+      }
+      #empty {
+        padding: 18px 0;
+        color: var(--muted);
+      }
+      .activity {
+        padding: 23px 26px 20px;
+      }
+      .caption {
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .activity h2 {
+        font-size: 16px;
+      }
+      .activity .row:first-child {
+        margin-bottom: 17px;
+      }
+      .block {
+        display: grid;
+        grid-template-columns: 35px minmax(0, 1fr);
+        gap: 6px 5px;
+      }
+      .block + .block {
+        margin-top: 12px;
+      }
+      .months,
+      .squares {
+        display: grid;
+        grid-template-columns: repeat(var(--weeks), minmax(0, 1fr));
+        gap: var(--gap, 4px);
+      }
+      .months,
+      .weekdays,
+      .axis {
+        font-size: 12px;
+        line-height: 1.2;
+        color: var(--muted);
+      }
+      .months {
+        grid-column: 2;
+      }
+      .weekdays {
+        display: grid;
+        grid-template-rows: repeat(7, 1fr);
+        gap: var(--gap, 4px);
+        align-items: center;
+      }
+      .weekdays span {
+        height: 0;
+        display: flex;
+        align-items: center;
+      }
+      .squares {
+        grid-template-rows: repeat(7, 1fr);
+        grid-auto-flow: column;
+      }
+      .day,
+      .key {
+        border-radius: 3px;
+        aspect-ratio: 1;
+        background: var(--v);
+      }
+      .day {
+        position: relative;
+        min-width: 0;
+        width: 100%;
+      }
+      .day:hover,
+      .day:focus-visible,
+      .day[aria-pressed="true"] {
+        outline: 1.5px solid var(--text);
+        outline-offset: 1px;
+        z-index: 1;
+      }
+      .incomplete {
+        background-image: repeating-linear-gradient(135deg, transparent 0 3px, var(--muted) 3px 4px);
+      }
+      .detail {
+        margin-top: 17px;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .detail b {
+        font-weight: 550;
+        color: var(--text);
+      }
+      .legend {
+        gap: 4px;
+      }
+      .key {
+        width: 12px;
+        border-radius: 2px;
+      }
+      .legend span:first-child {
+        margin-right: 3px;
+      }
+      .legend span:last-child {
+        margin-left: 3px;
+      }
+      .bars {
+        display: flex;
+        align-items: stretch;
+        height: 138px;
+        gap: clamp(1px, 0.3vw, 4px);
+        border-bottom: 1px solid var(--line);
+        background: repeating-linear-gradient(
+          to top,
+          transparent 0 calc(33.333% - 1px),
+          var(--line) calc(33.333% - 1px) 33.333%
+        );
+      }
+      .bars button {
+        flex: 1;
+        display: flex;
+        align-items: flex-end;
+        min-width: 0;
+      }
+      .bars i {
+        background: var(--plot);
+        width: 100%;
+      }
+      .bars .incomplete i {
+        background-image: inherit;
+      }
+      .bars button:hover,
+      .bars button[aria-pressed="true"] {
+        background-color: var(--soft);
+      }
+      .bars button:is(:hover, [aria-pressed="true"]) i {
+        background-color: var(--five);
+      }
+      .axis {
+        display: flex;
+        justify-content: space-between;
+        margin-top: 9px;
+      }
+      .breakdown {
+        margin: 29px 0 9px;
+        min-height: 30px;
+      }
+      .breakdown .row {
+        gap: 8px;
+      }
+      #clear {
+        font-size: 13px;
+        color: var(--accent);
+        padding: 5px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        text-align: right;
+        table-layout: fixed;
+        font-size: 14px;
+      }
+      th {
+        font-size: 12.5px;
+        font-weight: 500;
+        color: var(--muted);
+        padding: 9px 0;
+      }
+      th:first-child,
+      td:first-child {
+        text-align: left;
+        width: 43%;
+      }
+      th:last-child,
+      td:last-child {
+        width: 18%;
+      }
+      th:last-child {
+        padding-right: 8px;
+      }
+      th button {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 3px 0;
+      }
+      th button:hover {
+        color: var(--text);
+      }
+      th[aria-sort] button {
+        color: var(--accent);
+      }
+      td {
+        border-top: 1px solid var(--line);
+        height: 53px;
+      }
+      td button {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        text-align: left;
+        min-height: 44px;
+        font-size: 13px;
+        font-family: var(--mono);
+        overflow-wrap: anywhere;
+        letter-spacing: -0.25px;
+        max-width: 100%;
+        white-space: pre-wrap;
+      }
+      .prefix {
+        color: var(--muted);
+      }
+      .mark {
+        width: 24px;
+        height: 24px;
+        display: grid;
+        place-items: center;
+        background: var(--soft);
+        color: var(--muted);
+        border-radius: 6px;
+        flex: none;
+      }
+      tbody tr {
+        cursor: pointer;
+      }
+      tbody tr:hover {
+        background: var(--soft);
+      }
+      tbody tr:hover button,
+      tbody tr[aria-selected="true"] button,
+      tbody tr[aria-selected="true"] .mark {
+        color: var(--accent);
+      }
+      td:last-child svg {
+        width: 83%;
+        height: 26px;
+        margin-left: auto;
+        color: var(--plot);
+      }
+      td.active {
+        font-weight: 600;
+      }
+      td .share {
+        display: flex;
+        justify-content: flex-end;
+        align-items: center;
+        gap: 9px;
+      }
+      .track {
+        width: 37%;
+        height: 5px;
+        border-radius: 2px;
+        background: var(--zero);
+      }
+      .track i {
+        display: block;
+        height: 100%;
+        background: var(--plot);
+        border-radius: inherit;
+      }
+      footer {
+        border-top: 1px solid var(--line);
+        color: var(--muted);
+        font-size: 12px;
+        padding: 17px 0 30px;
+      }
+      .source {
+        gap: 7px;
+      }
+      summary {
+        cursor: pointer;
+        width: fit-content;
+      }
+      details {
+        margin-top: 11px;
+      }
+      details p {
+        margin: 8px 0;
+        max-width: 75ch;
+      }
+      #tip {
+        position: fixed;
+        z-index: 5;
+        pointer-events: none;
+        border: 1px solid var(--line);
+        background: var(--bg);
+        box-shadow: 0 5px 18px #0002;
+        padding: 12px 14px;
+        border-radius: 9px;
+        font-size: 12px;
+        width: max-content;
+        min-width: 190px;
+      }
+      #tip .row {
+        margin-top: 4px;
+      }
+      #tip span {
+        color: var(--muted);
+      }
+      #tip strong {
+        display: block;
+        margin-bottom: 7px;
+      }
+      #tip b {
+        font-weight: 550;
+      }
+      @media (max-width: 960px) {
+        .block {
+          --gap: 3px;
+        }
+        .metric {
+          padding: 18px;
+        }
+        .activity {
+          padding: 20px 18px;
+        }
+        .number {
+          font-size: 28px;
+        }
+        .number svg {
+          width: 31%;
+        }
+        .track {
+          display: none;
+        }
+        th:first-child,
+        td:first-child {
+          width: 42%;
+        }
+        th:last-child,
+        td:last-child {
+          width: 15%;
+        }
+        td button {
+          font-size: 12px;
+        }
+        .mark {
+          display: none;
+        }
+        .day {
+          border-radius: 2px;
+        }
+      }
+      @media (max-width: 780px) {
+        .block {
+          --gap: 2px;
+        }
+        .number svg {
+          display: none;
+        }
+        .intro {
+          align-items: flex-start;
+          flex-direction: column;
+          gap: 17px;
+          margin: 24px 0 18px;
+        }
+        .filters {
+          width: 100%;
+        }
+        .pick:first-child {
+          flex: 1;
+          max-width: none;
+        }
+        #model {
+          min-width: 0;
+          field-sizing: fixed;
+        }
+        .prefix {
+          display: block;
+          font-size: 11px;
+        }
+        th:last-child {
+          display: none;
+        }
+        /* Keep the trend or share under the model on small screens. */
+        table:not([hidden]),
+        thead,
+        tbody {
+          display: block;
+        }
+        tr {
+          display: grid;
+          grid-template-columns: 40% repeat(3, 20%);
+          align-items: center;
+        }
+        tbody tr {
+          border-top: 1px solid var(--line);
+        }
+        td {
+          font-size: 13px;
+          height: auto;
+          border: 0;
+        }
+        th:first-child,
+        td:first-child,
+        td:last-child {
+          width: auto;
+        }
+        td:last-child {
+          grid-area: 2 / 1;
+          color: var(--muted);
+          font-size: 10px;
+          text-align: left;
+          padding: 0 0 6px;
+        }
+        td:last-child svg {
+          height: 15px;
+          max-width: 90px;
+          margin: 0;
+        }
+        td:last-child[data-label]::before {
+          content: attr(data-label) ": ";
+        }
+        .weekdays,
+        .months {
+          font-size: 11px;
+        }
+        .block {
+          grid-template-columns: 28px minmax(0, 1fr);
+        }
+        .detail {
+          font-size: 11px;
+        }
+        .key {
+          width: 10px;
+        }
+      }
+      @media (max-width: 620px) {
+        header .wrap {
+          height: 56px;
+        }
+        .brand {
+          font-size: 16px;
+          gap: 6px;
+        }
+        .brand svg {
+          width: 25px;
+        }
+        .tools {
+          font-size: 11px;
+          gap: 6px;
+        }
+        h1 {
+          font-size: 26px;
+        }
+        .activity {
+          padding: 17px 14px 15px;
+        }
+        .metric {
+          padding: 15px 12px;
+        }
+        .label {
+          font-size: 12px;
+        }
+        .label svg {
+          display: none;
+        }
+        .number {
+          font-size: clamp(19px, 5.6vw, 25px);
+          letter-spacing: -0.6px;
+        }
+        .activity h2,
+        h2 {
+          font-size: 15px;
+        }
+        .caption {
+          font-size: 11px;
+        }
+        .breakdown {
+          margin: 17px 0 5px;
+        }
+        .legend {
+          gap: 3px;
+        }
+        .detail {
+          margin-top: 14px;
+        }
+        .pick svg:first-child {
+          display: none;
+        }
+        select {
+          padding-left: 10px;
+          padding-right: 26px;
+          font-size: 12px;
+          height: 42px;
+        }
+        .pick svg:last-child {
+          right: 7px;
+        }
+        .block {
+          --gap: 3px;
+        }
+        .filters {
+          gap: 7px;
+        }
+        td button {
+          font-size: 11.5px;
+          line-height: 1.35;
+        }
+        th {
+          font-size: 11px;
+        }
+        th button {
+          gap: 1px;
+        }
+        td {
+          font-size: 12px;
+        }
+        .row {
+          gap: 5px;
+        }
+        .report {
+          border-radius: 11px;
+        }
+        .metric:first-child {
+          border-radius: 10px 0 0;
+        }
+        .metric:last-child {
+          border-radius: 0 10px 0 0;
+        }
+        .intro {
+          gap: 14px;
+        }
+        #tip {
+          min-width: 172px;
+        }
+        .breakdown .caption {
+          font-size: 12px;
+        }
+        .source {
+          font-size: 11px;
+        }
+        footer {
+          padding-top: 14px;
+        }
+        .prefix {
+          font-size: 10.5px;
+        }
+        .axis {
+          font-size: 10px;
+        }
+      }
+      @media (max-width: 370px) {
+        .metric {
+          padding: 13px 8px;
+        }
+        .block {
+          --gap: 2px;
+        }
+        .key {
+          width: 8px;
+        }
+        .activity {
+          padding: 14px 10px;
+        }
+        .caption {
+          font-size: 10px;
+        }
+        th,
+        td {
+          font-size: 10px;
+        }
+        .legend {
+          gap: 2px;
+        }
+        .tools {
+          gap: 1px;
+        }
+        .brand {
+          font-size: 14px;
+        }
+      }
+      .scaled {
+        display: grid;
+        grid-template-columns: auto 1fr;
+        gap: 0 9px;
+      }
+      .scaled .axis {
+        grid-column: 2;
+      }
+      .ticks {
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        text-align: right;
+        color: var(--muted);
+        font-size: 11px;
+        line-height: 0;
+      }
+      @media (max-width: 620px) {
+        #period {
+          width: 118px;
+        }
+        .ticks {
+          font-size: 10px;
+        }
+        .scaled {
+          column-gap: 6px;
+        }
+        .detail .extra {
+          display: block;
+        }
+        .detail .separator {
+          display: none;
+        }
+        .breakdown,
+        .activity .row:first-child {
+          flex-wrap: wrap;
+        }
+        .breakdown .row {
+          margin-left: auto;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="wrap row">
+        <div class="brand">
+          <svg viewBox="0 0 36 36" aria-hidden="true">
+            <path
+              fill="#ff8b36"
+              d="M3 29V13Q3 7 9 6L22 3Q29 2 29 9V26L21 28V14Q21 11 18 12L14 13Q11 14 11 17V32Z"
+            />
+            <path
+              fill="#c74d08"
+              d="M24 3L30 7Q33 9 33 14V29L25 32V16Q25 9 19 10L10 12Q6 13 6 19V30L3 29V13Q3 7 9 6Z"
+            />
+            <path
+              fill="#ff933e"
+              d="M6 30V17Q6 11 12 10L25 7Q33 5 33 13V29L25 32V18Q25 15 22 16L17 17Q14 18 14 21V33Z"
+            />
+            <path fill="#ffbd79" d="M6 30V17Q6 11 12 10L25 7Q30 6 32 9Q29 7 25 8L12 11Q7 12 7 18V30Z" />
+          </svg>
+          oMLX Gateway
+        </div>
+        <div class="tools">
+          Reload to refresh
+          <button id="theme" aria-label="Switch theme"></button>
+        </div>
+      </div>
+    </header>
+    <main class="wrap">
+      <div class="row intro">
+        <h1>Model usage</h1>
+        <div class="filters">
+          <label class="pick">
+            <select id="model" aria-label="Model">
+              <option value="-1">All models</option>
+            </select>
+          </label>
+          <label class="pick">
+            <select id="period" aria-label="Time period">
+              <option value="30">Last 30 days</option>
+              <option value="90">Last 90 days</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <p id="unsaved" hidden role="alert">
+        Some usage could not be saved to the local volume. History may be incomplete.
+      </p>
+      <section class="report" aria-label="Usage history">
+        <div class="metrics" role="group" aria-label="Chart metric"></div>
+        <p id="missing" hidden></p>
+        <div class="activity">
+          <div class="row">
+            <h2 id="title"></h2>
+            <div id="range" class="caption"></div>
+          </div>
+          <div
+            id="plot"
+            role="group"
+            aria-label="Daily usage. Use the arrow keys to move by day or week. Select a day to see its breakdown."
+          ></div>
+          <div class="row detail">
+            <div id="stat"></div>
+            <div class="legend"></div>
+          </div>
+        </div>
+      </section>
+      <section aria-label="Model comparison">
+        <div class="row breakdown">
+          <h2>Usage by model</h2>
+          <div class="row">
+            <span id="when" class="caption" aria-live="polite"></span>
+            <button id="clear" hidden>Clear day</button>
+          </div>
+        </div>
+        <p id="empty" hidden>No usage recorded yet. Reload after a successful request.</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Model</th>
+              <th><button>Sessions</button></th>
+              <th><button>Requests</button></th>
+              <th><button>Tokens</button></th>
+              <th id="trend">Weekly trend</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </section>
+      <footer>
+        <div class="row">
+          <div class="source">Local volume · Daily totals only</div>
+          <span>UTC</span>
+        </div>
+        <details>
+          <summary>How usage is counted</summary>
+          <p>
+            Each public model ID counts separately, including aliases. All clients share an estimated session.
+            It starts on the first successful request after a restart or after 30 minutes of inactivity on
+            that model, and counts on the UTC day it starts.
+          </p>
+          <p>
+            Each successful inference counts once, including a completed stream, a batch of embeddings or an
+            incomplete Responses result. Errors, interrupted streams and model discovery don’t count.
+          </p>
+          <p>
+            Tokens include only reported input and output. Missing usage is unknown, not zero. The local
+            volume stores daily totals, not prompts, replies, keys or client identifiers.
+          </p>
+        </details>
+      </footer>
+    </main>
+    <div id="tip" hidden aria-hidden="true"></div>
+    <!-- prettier-ignore -->
+    <script type="application/json" id="history">__USAGE_JSON__</script>
+    <script>
+      const $ = (s) => document.querySelector(s),
+        $$ = (s) => [...document.querySelectorAll(s)];
+      const { today, unsaved, days: historyDays } = JSON.parse($("#history").textContent);
+      const currentYear = today.slice(0, 4);
+      const years = new Set([currentYear]);
+      const ids = new Set();
+      for (const [key, usage] of Object.entries(historyDays)) {
+        years.add(key.slice(0, 4));
+        for (const id of Object.keys(usage)) ids.add(id);
+      }
+      const models = [...ids].sort();
+      const labels = { sessions: "Sessions", requests: "Requests", tokens: "Tokens" };
+      const metrics = Object.keys(labels),
+        colors = ["zero", "one", "two", "three", "four", "five"];
+      const paths = {
+        model: "M12 2 2 7l10 5 10-5-10-5ZM2 12l10 5 10-5M2 17l10 5 10-5",
+        calendar: "M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM7 3v4m10-4v4M3 10h18",
+        down: "m6 9 6 6 6-6",
+        sun: "M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
+        moon: "M20 15A9 9 0 0 1 9 4a9 9 0 1 0 11 11Z",
+        Sessions: "M20 11a8 8 0 0 1-8 8H9l-6 3 1.5-6A8 8 0 1 1 20 11Z",
+        Requests: "M3 7h17l-4-4m5 14H4l4 4",
+        Tokens: "m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5m-9 5v10",
+        disk: "M3 6a9 3.5 0 1 0 18 0 9 3.5 0 1 0-18 0ZM3 6v12a9 3.5 0 0 0 18 0V6M3 12a9 3.5 0 0 0 18 0",
+        sort: "M12 4v16m-6-6 6 6 6-6",
+      };
+      const icon = (name, size = 16) =>
+        `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="${paths[name]}"/></svg>`;
+      const fmt = new Intl.NumberFormat("en-US").format;
+      const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumSignificantDigits: 3 })
+        .format;
+      const short = (n) => (n >= 10000 ? compact(n) : fmt(n));
+      const date = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", day: "numeric" })
+        .format;
+      const fullDate = new Intl.DateTimeFormat("en-US", {
+        timeZone: "UTC",
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      }).format;
+      const state = { model: -1, period: currentYear, metric: "requests", day: null, dark: true };
+      const yearly = () => state.period.length === 4;
+      const narrow = matchMedia("(max-width:620px)");
+      const zero = { sessions: 0, requests: 0, tokens: 0, missing: 0 };
+      const dayMs = 86400000;
+      let days = [],
+        rows = [],
+        items = [];
+
+      function sum(values) {
+        const total = { ...zero };
+        for (const value of values) {
+          total.sessions += value.sessions;
+          total.requests += value.requests;
+          total.tokens += value.tokens;
+          total.missing += value.missing;
+        }
+        return total;
+      }
+
+      // Only expand the selected UTC period. Keep days without requests in the chart.
+      function loadPeriod() {
+        const year = yearly();
+        const end = Date.parse(year && state.period !== currentYear ? `${state.period}-12-31` : today);
+        const start = year ? Date.parse(`${state.period}-01-01`) : end - (Number(state.period) - 1) * dayMs;
+        days = [];
+        for (let time = start; time <= end; time += dayMs) {
+          const d = new Date(time);
+          const usage = historyDays[d.toISOString().slice(0, 10)] ?? {};
+          days.push({ d, usage });
+        }
+        items = [];
+        models.forEach((id, i) => {
+          if (state.model !== -1 && state.model !== i) return;
+          const values = days.map(({ usage }) => (Object.hasOwn(usage, id) ? usage[id] : zero));
+          items.push({ i, values, total: sum(values) });
+        });
+        rows = days.map((_, i) => sum(items.map((item) => item.values[i])));
+      }
+
+      // A reported zero is different from no reported usage, even within a partial total.
+      function unknown(counts, metric) {
+        return metric === "tokens" && counts.missing > 0 && counts.missing === counts.requests;
+      }
+
+      function count(counts, metric, format = short) {
+        if (unknown(counts, metric)) return "—";
+        return format(counts[metric]) + (metric === "tokens" && counts.missing ? "*" : "");
+      }
+
+      function describe(counts, metric, format = fmt) {
+        if (unknown(counts, metric)) return "Tokens unknown";
+        const unit = counts[metric] === 1 ? metric.slice(0, -1) : metric;
+        const partial = metric === "tokens" && counts.missing;
+        return `${format(counts[metric])} ${unit}` + (partial ? " (incomplete)" : "");
+      }
+
+      const weekly = () => yearly() && days.length > 7;
+
+      function trend(values, metric) {
+        const step = weekly() ? 7 : 1;
+        const points = [];
+        for (let i = 0; i < values.length; i += step) {
+          const counts = sum(values.slice(i, i + step));
+          points.push(unknown(counts, metric) ? null : counts[metric]);
+        }
+        if (points.length < 2) return "";
+        const top = Math.max(...points, 1);
+        // Leave gaps rather than dipping to zero when every request lacked a count.
+        const path = points
+          .map((value, i) => {
+            if (value === null) return "";
+            const move = i === 0 || points[i - 1] === null ? "M" : "L";
+            return `${move}${1 + (i * 118) / (points.length - 1)} ${30 - (28 * value) / top}`;
+          })
+          .join(" ");
+        return `<svg aria-hidden="true" viewBox="0 0 120 32" preserveAspectRatio="none"><path d="${path}" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg>`;
+      }
+
+      function dayButton(i, max) {
+        const counts = rows[i];
+        const value = counts[state.metric];
+        const level = value ? Math.ceil(5 * Math.sqrt(value / max)) : 0;
+        const incomplete = state.metric === "tokens" && counts.missing;
+        const label = metrics.map((key) => describe(counts, key)).join(", ");
+        const bar = yearly() ? "" : `<i style="height:${(value / max) * 100}%"></i>`;
+        return `<button data-day="${i}" class="${yearly() ? "day" : "bar"}${incomplete ? " incomplete" : ""}"
+    style="--v:var(--${colors[level]})" aria-pressed="${state.day === i}"
+    aria-label="${fullDate(days[i].d)}: ${label}"
+    tabindex="${i === (state.day ?? rows.length - 1) ? 0 : -1}">${bar}</button>`;
+      }
+
+      function calendar(start, end, offset, max) {
+        const weeks = end - start;
+        let months = "",
+          grid = "";
+        for (let i = Math.max(0, start * 7 - offset); i < Math.min(rows.length, end * 7 - offset); i++) {
+          const col = Math.floor((i + offset) / 7) - start;
+          const d = days[i].d;
+          if ((d.getUTCDate() === 1 || i === start * 7 - offset) && weeks - col >= 3) {
+            months += `<span style="grid-column:${col + 1};grid-row:1">${d.toLocaleDateString("en-US", { month: "short", timeZone: "UTC" })}</span>`;
+          }
+          grid += dayButton(i, max);
+        }
+        if (!grid) return "";
+        return `<div class="block" style="--weeks:${weeks}"><div class="months">${months}</div>
+    <div class="weekdays"><span style="grid-row:1">Mon</span><span style="grid-row:3">Wed</span><span style="grid-row:5">Fri</span><span style="grid-row:7">Sun</span></div>
+    <div class="squares">${start ? "" : "<i></i>".repeat(offset)}${grid}</div></div>`;
+      }
+
+      function chart(totals) {
+        const metric = state.metric,
+          vals = rows.map((row) => row[metric]);
+        const peak = vals.indexOf(Math.max(...vals));
+        const max = Math.max(1, vals[peak]);
+        const first = days[0].d,
+          last = days.at(-1).d;
+        const incomplete = metric === "tokens" && totals.missing;
+        $("#title").textContent = incomplete ? "Daily reported tokens" : "Daily " + metric;
+        $("#range").textContent =
+          days.length === 1
+            ? fullDate(first)
+            : (first.getUTCFullYear() === last.getUTCFullYear() ? date(first) : fullDate(first)) +
+              " – " +
+              fullDate(last);
+        if (yearly()) {
+          // Size even a partial year for the full Monday-first calendar.
+          const offset = (first.getUTCDay() + 6) % 7;
+          const yearDays = (Date.parse(`${state.period}-12-31`) - first) / dayMs + 1;
+          const weeks = Math.ceil((yearDays + offset) / 7),
+            split = Math.ceil(weeks / 2);
+          plot.innerHTML = narrow.matches
+            ? calendar(0, split, offset, max) + calendar(split, weeks, offset, max)
+            : calendar(0, weeks, offset, max);
+          $(".legend").innerHTML =
+            "<span>Less</span>" +
+            colors.map((c) => `<i class="key" style="--v:var(--${c})"></i>`).join("") +
+            "<span>More</span>";
+        } else {
+          const unit = Math.max(1, 10 ** Math.floor(Math.log10(max / 3)));
+          const tick = Math.ceil(max / (3 * unit)) * unit;
+          const ticks = [3, 2, 1, 0].map((n) => `<span>${short(n * tick)}</span>`).join("");
+          const bars = vals.map((_, i) => dayButton(i, 3 * tick)).join("");
+          const axis = [0, 0.25, 0.5, 0.75, 1]
+            .map((x) => `<span>${date(days[Math.round(x * (days.length - 1))].d)}</span>`)
+            .join("");
+          plot.innerHTML = `<div class="scaled"><div class="ticks">${ticks}</div><div class="bars">${bars}</div><div class="axis">${axis}</div></div>`;
+          $(".legend").textContent = "";
+        }
+        const active = vals.filter(Boolean).length;
+        const unit = `day${active === 1 ? "" : "s"}`;
+        const activity = incomplete ? `${unit} with positive reported tokens` : `active ${unit}`;
+        const busiest = vals[peak]
+          ? `<span class="extra"><span class="separator"> &nbsp;·&nbsp; </span>Busiest day: <b>${date(days[peak].d)}</b> · ${describe(rows[peak], metric, short)}</span>`
+          : "";
+        $("#stat").innerHTML = `<b>${active}</b> ${activity}${busiest}`;
+      }
+
+      // Public IDs are arbitrary strings. Only use the index in markup and insert the
+      // exact ID as text, styling the first path component without changing routing.
+      function modelCell(row, i) {
+        const id = models[i],
+          slash = id.indexOf("/") + 1;
+        const cell = row.insertCell();
+        cell.innerHTML = `<button><span class="mark">${icon("Tokens", 15)}</span><span class="name"></span></button>`;
+        const name = cell.querySelector(".name");
+        if (slash) {
+          const prefix = document.createElement("span");
+          prefix.className = "prefix";
+          prefix.textContent = id.slice(0, slash);
+          name.append(prefix);
+        }
+        name.append(id.slice(slash));
+        cell.querySelector("button").ariaLabel = state.model === i ? "Show all models" : "View " + id;
+      }
+
+      function table() {
+        const metric = state.metric,
+          selected = state.day !== null;
+        $("#when").textContent = selected ? fullDate(days[state.day].d) : "";
+        $("#clear").hidden = !selected;
+        const countsFor = (item) => (selected ? item.values[state.day] : item.total);
+        const rank = (item) => (unknown(countsFor(item), metric) ? -1 : countsFor(item)[metric]);
+        const ranked = items.slice().sort((a, b) => rank(b) - rank(a));
+        const largest = ranked.length ? Math.max(1, rank(ranked[0])) : 1;
+        $$("th button").forEach((button, k) => {
+          const key = metrics[k];
+          button.innerHTML = labels[key] + (key === metric ? icon("sort", 13) : "");
+          if (key === metric) button.parentElement.setAttribute("aria-sort", "descending");
+          else button.parentElement.removeAttribute("aria-sort");
+        });
+        const day = rows[state.day];
+        const shareLabel = metric === "tokens" && day?.missing ? "Reported share" : "Share";
+        $("#trend").textContent = selected ? shareLabel : (weekly() ? "Weekly" : "Daily") + " trend";
+        const body = $("tbody");
+        body.replaceChildren();
+        for (const item of ranked) {
+          const counts = countsFor(item);
+          const row = body.insertRow();
+          row.dataset.model = item.i;
+          row.setAttribute("aria-selected", state.model === item.i);
+          modelCell(row, item.i);
+          for (const key of metrics) {
+            const cell = row.insertCell();
+            if (key === metric) cell.className = "active";
+            cell.title = cell.ariaLabel = describe(counts, key);
+            const track =
+              key === metric && items.length > 1 && !unknown(counts, key)
+                ? `<span class="track"><i style="width:${(100 * counts[key]) / largest}%"></i></span>`
+                : "";
+            cell.innerHTML = `<div class="share">${track}${count(counts, key)}</div>`;
+          }
+          const last = row.insertCell();
+          if (selected) {
+            last.dataset.label = shareLabel;
+            last.textContent =
+              day[metric] && !unknown(counts, metric)
+                ? Math.round((100 * counts[metric]) / day[metric]) + "%"
+                : "—";
+          } else {
+            last.innerHTML = unknown(counts, metric) ? "—" : trend(item.values, metric);
+          }
+        }
+      }
+
+      function render() {
+        $("#tip").hidden = true;
+        loadPeriod();
+        const totals = sum(rows);
+        $("#missing").hidden = !totals.missing;
+        $("#missing").textContent =
+          `Token usage missing for ${fmt(totals.missing)} ${totals.missing === 1 ? "request" : "requests"}. * Incomplete total · — Unknown` +
+          (state.metric === "tokens" ? " · Stripes mark incomplete days." : "");
+        $$(".metric").forEach((el, k) => {
+          const key = metrics[k];
+          el.setAttribute("aria-pressed", state.metric === key);
+          el.title = el.ariaLabel = describe(totals, key);
+          const line = unknown(totals, key) ? "" : trend(rows, key);
+          el.innerHTML = `<span class="label">${icon(labels[key], 17)}${labels[key]}</span><span class="number">${count(totals, key)}${line}</span>`;
+        });
+        chart(totals);
+        table();
+      }
+      function readDay(el) {
+        const i = +el.dataset.day,
+          t = $("#tip"),
+          r = el.getBoundingClientRect();
+        t.innerHTML =
+          `<strong>${fullDate(days[i].d)}</strong>` +
+          metrics
+            .map(
+              (key) =>
+                `<div class="row"><span>${labels[key]}</span><b>${unknown(rows[i], key) ? "Unknown" : count(rows[i], key, fmt)}</b></div>`,
+            )
+            .join("");
+        t.hidden = false;
+        t.style.left =
+          Math.max(6, Math.min(innerWidth - t.offsetWidth - 6, r.left + r.width / 2 - t.offsetWidth / 2)) +
+          "px";
+        t.style.top = (r.top > t.offsetHeight + 12 ? r.top - t.offsetHeight - 9 : r.bottom + 9) + "px";
+      }
+      function selectDay(i) {
+        state.day = state.day === i ? null : i;
+        $$("[data-day]").forEach((el) => el.setAttribute("aria-pressed", +el.dataset.day === state.day));
+        $("#tip").hidden = true;
+        table();
+      }
+      function theme() {
+        document.documentElement.style.colorScheme = state.dark ? "dark" : "light";
+        $("#theme").innerHTML = icon(state.dark ? "sun" : "moon", 19);
+        $("#theme").ariaLabel = `Use ${state.dark ? "light" : "dark"} theme`;
+      }
+      $("#theme").onclick = () => {
+        state.dark = !state.dark;
+        theme();
+      };
+      theme();
+      $(".source").insertAdjacentHTML("afterbegin", icon("disk", 15));
+      $$(".pick").forEach((el, i) => {
+        el.insertAdjacentHTML("afterbegin", icon(i ? "calendar" : "model"));
+        el.insertAdjacentHTML("beforeend", icon("down", 14));
+      });
+      $("#unsaved").hidden = !unsaved;
+      $("#empty").hidden = models.length > 0;
+      $("table").hidden = models.length === 0;
+      for (const year of [...years].sort().reverse()) $("#period").add(new Option(year, year));
+      $("#period").value = currentYear;
+      models.forEach((name, i) => $("#model").add(new Option(name, i)));
+      $("#model").onchange = (e) => {
+        state.model = +e.target.value;
+        render();
+      };
+      $("#period").onchange = (e) => {
+        state.period = e.target.value;
+        state.day = null;
+        render();
+      };
+      metrics.forEach((key, i) => {
+        const el = document.createElement("button");
+        el.className = "metric";
+        $(".metrics").append(el);
+        el.onclick = $$("th button")[i].onclick = () => {
+          state.metric = key;
+          render();
+        };
+      });
+      $("tbody").onclick = (e) => {
+        const row = e.target.closest("tr");
+        if (!row) return;
+        const i = +row.dataset.model;
+        state.model = state.model === i ? -1 : i;
+        $("#model").value = state.model;
+        render();
+        if (e.detail === 0) $("#model").focus();
+        if ($(".metrics").getBoundingClientRect().top < 0) $(".intro").scrollIntoView({ block: "start" });
+      };
+      $("#clear").onclick = () => {
+        selectDay(null);
+        plot.querySelector('[tabindex="0"]').focus();
+      };
+      const plot = $("#plot");
+      plot.onpointerover = (e) => {
+        const el = e.target.closest("[data-day]");
+        if (el && e.pointerType !== "touch") readDay(el);
+      };
+      plot.onpointerleave = () => ($("#tip").hidden = true);
+      plot.addEventListener("focusout", () => ($("#tip").hidden = true));
+      plot.addEventListener("focusin", (e) => {
+        if (!e.target.matches("[data-day]")) return;
+        plot.querySelector('[tabindex="0"]').tabIndex = -1;
+        e.target.tabIndex = 0;
+        readDay(e.target);
+      });
+      plot.onclick = (e) => {
+        const el = e.target.closest("[data-day]");
+        if (el) selectDay(+el.dataset.day);
+      };
+      plot.onkeydown = (e) => {
+        if (e.key === "Escape") {
+          selectDay(null);
+          return;
+        }
+        const i = +e.target.dataset.day;
+        const next = {
+          ArrowLeft: i - (yearly() ? 7 : 1),
+          ArrowRight: i + (yearly() ? 7 : 1),
+          ArrowUp: i - 1,
+          ArrowDown: i + 1,
+          Home: 0,
+          End: days.length - 1,
+        }[e.key];
+        if (!Number.isInteger(next)) return;
+        e.preventDefault();
+        $(`[data-day="${next}"]`)?.focus();
+      };
+      addEventListener("scroll", () => ($("#tip").hidden = true));
+      narrow.onchange = render;
+      render();
+    </script>
+  </body>
+</html>
