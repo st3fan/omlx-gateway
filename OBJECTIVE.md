@@ -12,7 +12,7 @@ Give developers who run their own oMLX servers one secure, OpenAI-compatible end
 - Clients can use oMLX's native Responses API for structured output and streamed generation. Leave conversation storage to the selected server and preserve the client's storage preference.
 - Code indexers can request text embeddings by exact model ID using the same base URL and key. List embedding IDs separately at startup and keep them out of chat discovery. Leave vector storage and indexing to clients.
 - Operators can issue and revoke a separate API key for each client through local configuration. All valid keys grant the same access. Revoking one leaves the others working.
-- Operators can opt into a private homepage to compare daily sessions, requests and reported tokens across public model IDs. History survives container replacement on the same local volume.
+- Operators can opt into a private homepage to compare sessions, requests and reported tokens across public model IDs, from the last hour to a full year. History survives container replacement on the same local volume.
 
 ## Security and privacy
 
@@ -28,7 +28,7 @@ Treat every request as untrusted, even behind Caddy or a Cloudflare Tunnel. Auth
 | `GET /` | Separate operator password, only when enabled | Review local usage history |
 | `GET /healthz` | Internal only | Check that the gateway is running |
 
-Deny all other operations by default. Keep the gateway stateless unless the operator enables local usage history. Persist only daily counts by public model ID, never request events, client identifiers, credentials or inference content. Send no metrics or telemetry elsewhere.
+Deny all other operations by default. Keep the gateway stateless unless the operator enables local usage history. Only then retain operational metadata for each authenticated API call: completion time, matched route, routed public model ID, status and outcome, streaming flag, reported token counts, duration, time to first output and whether the call started a session. Never store client identifiers, addresses, credentials, raw URLs, headers or inference content. Send no metrics or telemetry elsewhere.
 
 On every successful startup, print one stdout summary listing each server’s hostname, available models and the last two characters of its upstream API key. Mask keys of two characters or fewer completely. Treat startup output as private.
 

@@ -2,7 +2,7 @@
 
 ## Gateway
 
-Use stable Rust and Cargo. Serve HTTP requests with Axum on Tokio and use reqwest for the upstream connection to oMLX. Keep the gateway stateless by default. The optional usage homepage requires a local directory, not a database service.
+Use stable Rust and Cargo. Serve HTTP requests with Axum on Tokio and use reqwest for the upstream connection to oMLX. Keep the gateway stateless by default. For optional local usage history use `rusqlite` with bundled SQLite. No database service is required.
 
 ### Hybrid OpenAI protocol handling
 
@@ -42,7 +42,9 @@ Write one stdout line per request, including rejections, when headers are ready.
 
 Require both `GATEWAY_USAGE_DIR` and a separate strong `GATEWAY_DASHBOARD_PASSWORD`. Only then serve a read-only `GET /` with HTTP Basic authentication for `operator`. Embed the page and its data in a single uncached response. Never expose the dashboard publicly or accept an inference key for it.
 
-Store daily UTC aggregates by exact public model ID in a dedicated single-writer volume. Keep the last activity time in memory only. Count one successful inference per completed reply, including an embedding batch or a valid `incomplete` Responses result. Do not request extra usage, tokenize locally or buffer whole streams. Distinguish missing usage from reported zero. Start a session on first use after startup or after 30 minutes of inactivity for that ID. Keep history until the operator removes it. Reject unusable storage at startup; warn on the homepage if later writes fail without failing inference. No external telemetry.
+Keep one SQLite row per authenticated API call on a dedicated single-writer volume until the operator removes the history. Follow the field allowlist in `OBJECTIVE.md`. Use the matched route and only a catalog-validated public ID. Include discovery and failures, distinguishing stream interruption from HTTP status. Never record the homepage, authentication failures or internal requests. Keep SQLite operations off async workers. Reject unusable storage at startup; warn on the homepage if later writes fail without failing inference. No external telemetry.
+
+Query UTC daily and rolling minute/hour aggregates for the homepage. Send only aggregates to the browser. Count one successful inference per completed reply, including an embedding batch or a valid `incomplete` Responses result. Do not request extra usage, tokenize locally or buffer whole streams. Distinguish missing usage from reported zero. Start a session on first success after startup or after 30 idle minutes per exact public ID. Keep the inactivity timer in memory only.
 
 ## Packaging and distribution
 
