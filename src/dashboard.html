@@ -25,6 +25,60 @@
         --neutral: light-dark(#818a96, #7d8795);
         --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
       }
+      :root[data-palette="aurora"] {
+        --bg: light-dark(#f2faf7, #061718);
+        --surface: light-dark(#fcfffd, #0c2223);
+        --soft: light-dark(#e4f4ef, #163335);
+        --line: light-dark(#ccded9, #234243);
+        --text: light-dark(#0d302c, #ebfff6);
+        --muted: light-dark(#496962, #9bbfb7);
+        --accent: light-dark(#006750, #5df5ba);
+        --plot: light-dark(#00866d, #34dfac);
+        --zero: light-dark(#e7f0ee, #193335);
+        --one: light-dark(#97e5bd, #106566);
+        --two: light-dark(#46cda5, #0b8b80);
+        --three: light-dark(#12a996, #0ab997);
+        --four: light-dark(#007e78, #47e9a7);
+        --five: light-dark(#004b57, #ccff83);
+        --tint: light-dark(#e8fff3, #10332d);
+        --neutral: light-dark(#70968c, #659a92);
+      }
+      :root[data-palette="synthwave"] {
+        --bg: light-dark(#fbf5ff, #140c23);
+        --surface: light-dark(#fffbff, #211331);
+        --soft: light-dark(#f4e9fb, #342048);
+        --line: light-dark(#e7d7f0, #462957);
+        --text: light-dark(#2f143f, #fff2ff);
+        --muted: light-dark(#70587d, #c0a5d3);
+        --accent: light-dark(#a4006e, #ff8ddd);
+        --plot: light-dark(#cc208e, #ff61c4);
+        --zero: light-dark(#f2eaf6, #322040);
+        --one: light-dark(#ffc693, #6441ab);
+        --two: light-dark(#ff99b7, #a446d5);
+        --three: light-dark(#eb56a7, #e955c1);
+        --four: light-dark(#a32cb2, #ff8997);
+        --five: light-dark(#562081, #ffda89);
+        --tint: light-dark(#ffeff9, #361934);
+        --neutral: light-dark(#9b76ac, #ab81c5);
+      }
+      :root[data-palette="glacier"] {
+        --bg: light-dark(#f2f7ff, #091226);
+        --surface: light-dark(#fcfdff, #101e39);
+        --soft: light-dark(#e6efff, #1b2d4e);
+        --line: light-dark(#d3def1, #283c5f);
+        --text: light-dark(#142648, #edf5ff);
+        --muted: light-dark(#516588, #a3b8de);
+        --accent: light-dark(#204fbb, #75d7ff);
+        --plot: light-dark(#2864db, #58baff);
+        --zero: light-dark(#e8eef8, #1c2c49);
+        --one: light-dark(#96deff, #304fa6);
+        --two: light-dark(#54bfff, #3669ee);
+        --three: light-dark(#3090f0, #3f96ff);
+        --four: light-dark(#3456cd, #53d6ff);
+        --five: light-dark(#332688, #c1ffff);
+        --tint: light-dark(#eaf5ff, #132c4c);
+        --neutral: light-dark(#738bb2, #7996c3);
+      }
       * {
         box-sizing: border-box;
       }
@@ -1296,6 +1350,14 @@
         theme();
       };
       theme();
+      const palettes = ["orange", "aurora", "synthwave", "glacier"];
+      let palette = 0;
+      addEventListener("keydown", (e) => {
+        if (e.key !== "t" || e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+        if (e.target.matches("select, input, textarea") || e.target.isContentEditable) return;
+        palette = (palette + 1) % palettes.length;
+        document.documentElement.dataset.palette = palettes[palette];
+      });
       $(".source").insertAdjacentHTML("afterbegin", icon("disk", 15));
       $$(".pick").forEach((el, i) => {
         el.insertAdjacentHTML("afterbegin", icon(i ? "calendar" : "model"));
