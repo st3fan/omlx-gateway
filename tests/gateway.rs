@@ -11,13 +11,14 @@ use axum::{
     routing::{get, post},
 };
 use common::serve;
-use omlx_gateway::{Upstream, gateway};
+use omlx_gateway::{Upstream, UsageConfig, gateway, gateway_with_usage};
 use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::sync::{Barrier, Notify, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
 const KEY: &str = "e45f19ad87c2b671dc6036ac489fb570";
+const OPERATOR: &str = "bdfc6333c32a1834a413bc6059e8bb67";
 const FIRST: &str = "first-secret";
 const SECOND: &str = "second-secret";
 const TOOL_DELTA: &str = r#""choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"model\":\"resolved\"}"}}]}}]"#;
@@ -176,6 +177,16 @@ fn mock_completion(
                 tx.send(Ok(event)).await.unwrap();
                 return;
             }
+            if request["test"] == "usage" {
+                let report =
+                    "data: {\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2}}\r\n\r\n";
+                let delta =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"private-output\"}}]}\n\n";
+                tx.send(Ok(format!("{delta}{report}{report}{DONE}")))
+                    .await
+                    .unwrap();
+                return;
+            }
             if text {
                 tx.send(Ok(format!("{TEXT_END}{DONE}"))).await.unwrap();
                 return;
@@ -332,6 +343,10 @@ impl Fixture {
     }
 
     async fn with_prefixes(prefixes: [Option<&str>; 2]) -> Self {
+        Self::configured(prefixes, None).await
+    }
+
+    async fn configured(prefixes: [Option<&str>; 2], usage: Option<UsageConfig>) -> Self {
         let (tx, calls) = mpsc::unbounded_channel();
         let finish = Arc::new(Notify::new());
         let mut servers = Self::mocks(Ipv4Addr::LOCALHOST, tx, finish.clone()).await;
@@ -339,7 +354,7 @@ impl Fixture {
             prefix: prefix.map(str::to_owned),
             ..mock.upstream.clone()
         });
-        let (app, _) = gateway(KEY, upstreams).await.unwrap();
+        let (app, _) = gateway_with_usage(KEY, upstreams, usage).await.unwrap();
         for mock in &mut servers {
             mock.assert_discovery();
         }
@@ -388,6 +403,290 @@ impl Fixture {
     }
 }
 
+async fn dashboard(client: &Client, base: &str) -> Value {
+    let reply = client
+        .get(base)
+        .basic_auth("operator", Some(OPERATOR))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    assert_eq!(reply.headers()["cache-control"], "no-store");
+    let html = reply.text().await.unwrap();
+    for private in [
+        KEY,
+        FIRST,
+        SECOND,
+        OPERATOR,
+        "private-input",
+        "private-error",
+        "private-output",
+        "private-invalid-id",
+        "completed_ms",
+        "first_token_ms",
+        "</script><b>",
+    ] {
+        assert!(!html.contains(private));
+    }
+    let (_, data) = html.split_once("id=\"history\">").unwrap();
+    serde_json::from_str(data.split_once("</script>").unwrap().0).unwrap()
+}
+
+#[tokio::test]
+async fn private_usage_counts_only_complete_inference_and_recovers_failed_writes() {
+    let directory = std::env::temp_dir().join(format!("omlx-{}", rand::random::<u64>()));
+    std::fs::create_dir(&directory).unwrap();
+    let config = UsageConfig {
+        directory: directory.clone(),
+        password: OPERATOR.into(),
+    };
+    let f = Fixture::configured([None, Some("Studio")], Some(config)).await;
+    let db_path = directory.join("usage.db");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    assert_eq!(dashboard(&f.client, &f.base).await["days"], json!({}));
+    let home = || f.client.get(&f.base);
+    for request in [
+        home(),
+        home().bearer_auth(KEY),
+        home().basic_auth("operator", Some(KEY)),
+        home()
+            .basic_auth("operator", Some(OPERATOR))
+            .header("authorization", "Basic extra"),
+    ] {
+        let reply = request.send().await.unwrap();
+        assert_eq!(reply.status(), 401);
+        assert!(
+            reply.headers()["www-authenticate"]
+                .to_str()
+                .unwrap()
+                .starts_with("Basic ")
+        );
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+    }
+    assert_eq!(
+        f.client
+            .get(format!("{}/v1/models", f.base))
+            .basic_auth("operator", Some(OPERATOR))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(f.models().send().await.unwrap().status(), 200);
+    assert_eq!(
+        f.chat()
+            .body("private-input")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        f.chat()
+            .query(&[("secret", "private-query")])
+            .json(&json!({"model":"private-invalid-id"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        f.chat()
+            .json(&json!({"model":"small","test":"failure"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        502
+    );
+    for id in ["small", "Studio/big"] {
+        let mut stream = f
+            .chat()
+            .json(&json!({"model":id,"stream":true,"test":"usage"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(stream.chunk().await.unwrap().is_some());
+        f.finish.notify_one();
+        assert!(stream.text().await.unwrap().ends_with(DONE));
+    }
+    let mut failed = f
+        .chat()
+        .json(&json!({"model":"small","stream":true,"test":"late-error"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(failed.chunk().await.unwrap().is_some());
+    f.finish.notify_one();
+    assert!(failed.text().await.unwrap().contains("private-error"));
+    // Passthrough still relays the full body when it is too large to verify for accounting.
+    let large = f
+        .chat()
+        .json(&json!({"model":"small","test":"oversized"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(large["content"].as_str().unwrap().len(), 4 * 1024 * 1024);
+    let object = RESPONSE
+        .replace('\n', "")
+        .replace("completed", "incomplete");
+    let delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"private-output\"}\n\n";
+    let end =
+        format!("{delta}data: {{\"type\":\"response.incomplete\",\"response\":{object}}}\n\n");
+    let mut stream = f
+        .responses()
+        .json(&json!({"model":"small","stream":true,"events":end}))
+        .send()
+        .await
+        .unwrap();
+    let mut start = Vec::new();
+    while start.len() < CREATED.len() {
+        start.extend_from_slice(&stream.chunk().await.unwrap().unwrap());
+    }
+    assert_eq!(start, CREATED.as_bytes());
+    f.finish.notify_one();
+    assert_eq!(stream.text().await.unwrap(), end);
+    assert_eq!(
+        f.text()
+            .json(&json!({"model":"small","prompt":"private-input"}))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        TEXT_REPLY
+    );
+    let id = "org/</script><b>/alias";
+    f.servers[0].set_models(vec![model(id, "llm")]);
+    f.chat()
+        .json(&json!({"model":id}))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    f.servers[0].set_models(vec![]);
+    let before = dashboard(&f.client, &f.base).await;
+    let day = before["today"].as_str().unwrap();
+    assert_eq!(
+        before["days"][day],
+        json!({
+            "small":{"sessions":1,"requests":3,"tokens":32,"missing":0},
+            "Studio/big":{"sessions":1,"requests":1,"tokens":13,"missing":0},
+            (id):{"sessions":1,"requests":1,"tokens":0,"missing":1}
+        })
+    );
+    for (window, slot) in [("1h", "59"), ("24h", "23"), ("7d", "167")] {
+        assert_eq!(before["recent"][window][slot], before["days"][day]);
+    }
+    // A second SQLite writer can hold a lock without preventing dashboard reads.
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for unsaved in [true, false] {
+        let reply = f
+            .embeddings()
+            .json(&json!({"model":"Studio/embed","input":["private-input","b"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 200);
+        let snapshot = dashboard(&f.client, &f.base).await;
+        assert_eq!(snapshot["unsaved"], unsaved);
+        if unsaved {
+            db.execute_batch("ROLLBACK").unwrap();
+        }
+    }
+    assert_eq!(
+        dashboard(&f.client, &f.base).await["days"][day]["Studio/embed"],
+        json!({"sessions":1,"requests":2,"tokens":6,"missing":0})
+    );
+    let count = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM calls"), 13);
+    assert_eq!(
+        count("SELECT count(*) FROM calls WHERE model IS NULL AND status IN (200,400,404)"),
+        3
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM calls WHERE model='small' AND status=502 AND outcome='error'"),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM calls WHERE status=200 AND outcome='error' AND session_start=0"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM calls WHERE status=200 AND outcome='unverified' AND session_start=0"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM calls WHERE streaming AND first_token_ms BETWEEN 0 AND duration_ms AND outcome='success'"
+        ),
+        3
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM calls WHERE endpoint='/v1/chat/completions' AND input_tokens=11 AND output_tokens=2 AND total_tokens=13"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM calls WHERE endpoint='/v1/responses' AND input_tokens=7 AND output_tokens=5 AND total_tokens=12"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM calls WHERE endpoint='/v1/embeddings' AND input_tokens=3 AND output_tokens IS NULL AND first_token_ms IS NULL"
+        ),
+        2
+    );
+    let mut cancelled = f
+        .text()
+        .json(&json!({"model":"Studio/big","prompt":"private-input","stream":true,"test":"cancel"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(cancelled.chunk().await.unwrap().is_some());
+    drop(cancelled);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        f.finish.notified().await;
+        while count("SELECT count(*) FROM calls WHERE streaming AND status=200 AND outcome='interrupted' AND session_start=0") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(count("SELECT count(*) FROM calls"), 14);
+    let contents = std::fs::read(db_path).unwrap();
+    for private in [
+        KEY,
+        FIRST,
+        SECOND,
+        OPERATOR,
+        "private-",
+        "-1.20e-2",
+        "127.0.0.1",
+    ] {
+        assert!(
+            !contents
+                .windows(private.len())
+                .any(|s| s == private.as_bytes())
+        );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires Linux Docker and the locally built omlx-gateway:ci image"]
 async fn docker_smoke() {
@@ -420,47 +719,66 @@ async fn docker_smoke() {
     let [one, two] = servers
         .each_ref()
         .map(|mock| mock.upstream.endpoint.clone());
-    let container = Container(docker(&[
-        "run",
-        "--pull=never",
-        "--detach",
-        "--read-only",
-        "--cap-drop=ALL",
-        "-p",
-        "127.0.0.1::8080",
-        "-e",
-        &format!("OMLX1_ENDPOINT={one}"),
-        "-e",
-        &format!("OMLX1_API_KEY={FIRST}"),
-        "-e",
-        "OMLX1_PREFIX=MacBookPro",
-        "-e",
-        &format!("OMLX2_ENDPOINT={two}"),
-        "-e",
-        &format!("OMLX2_API_KEY={SECOND}"),
-        "-e",
-        &format!("GATEWAY_API_KEY={KEY}"),
-        "omlx-gateway:ci",
-    ]));
-    let address = docker(&["port", &container.0, "8080/tcp"]);
+    struct Volume(String);
+    impl Drop for Volume {
+        fn drop(&mut self) {
+            let _ = Command::new("docker")
+                .args(["volume", "rm", &self.0])
+                .output();
+        }
+    }
+    let volume = Volume(docker(&["volume", "create"]));
     let client = Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    let url = format!("http://{address}/v1/models");
-    // Docker publishes the port before discovery finishes and the gateway starts listening.
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if let Ok(response) = client.get(&url).send().await {
-                assert_eq!(response.status(), 401);
-                break;
+    let start = async || {
+        let container = Container(docker(&[
+            "run",
+            "--pull=never",
+            "--detach",
+            "--read-only",
+            "--cap-drop=ALL",
+            "-v",
+            &format!("{}:/usage", volume.0),
+            "-e",
+            "GATEWAY_USAGE_DIR=/usage",
+            "-e",
+            &format!("GATEWAY_DASHBOARD_PASSWORD={OPERATOR}"),
+            "-p",
+            "127.0.0.1::8080",
+            "-e",
+            &format!("OMLX1_ENDPOINT={one}"),
+            "-e",
+            &format!("OMLX1_API_KEY={FIRST}"),
+            "-e",
+            "OMLX1_PREFIX=MacBookPro",
+            "-e",
+            &format!("OMLX2_ENDPOINT={two}"),
+            "-e",
+            &format!("OMLX2_API_KEY={SECOND}"),
+            "-e",
+            &format!("GATEWAY_API_KEY={KEY}"),
+            "omlx-gateway:ci",
+        ]));
+        let address = docker(&["port", &container.0, "8080/tcp"]);
+        let url = format!("http://{address}/v1/models");
+        // Docker publishes the port before discovery finishes and the gateway starts listening.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(response) = client.get(&url).send().await {
+                    assert_eq!(response.status(), 401);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("container did not start");
+        })
+        .await
+        .expect("container did not start");
+        (container, address, url)
+    };
+    let (container, address, url) = start().await;
     for mock in &mut servers {
         mock.assert_discovery();
     }
@@ -520,9 +838,38 @@ async fn docker_smoke() {
     assert_eq!(logs.matches("key=…et").count(), 2);
     assert!(logs.contains("Total: models=10  servers=2"));
     assert!(logs.contains("embedding: \"embed\""));
-    for private in [KEY, FIRST, SECOND, &one, &two, "private-input", "-1.20e-2"] {
+    for private in [
+        KEY,
+        FIRST,
+        SECOND,
+        OPERATOR,
+        &one,
+        &two,
+        "private-input",
+        "-1.20e-2",
+    ] {
         assert!(!logs.contains(private));
     }
+    drop(container);
+    let (_replacement, address, _) = start().await;
+    let base = format!("http://{address}");
+    let history = dashboard(&client, &base).await;
+    let day = history["today"].as_str().unwrap();
+    assert_eq!(history["days"][day]["MacBookPro/small"]["tokens"], 12);
+    assert_eq!(history["days"][day]["embed"]["requests"], 1);
+    client
+        .post(format!("{base}/v1/embeddings"))
+        .bearer_auth(KEY)
+        .json(&json!({"model":"embed","input":"private-input"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        dashboard(&client, &base).await["days"][day]["embed"],
+        json!({"sessions":2,"requests":2,"tokens":6,"missing":0})
+    );
 }
 
 #[tokio::test]
@@ -1420,6 +1767,7 @@ async fn streams_before_upstream_finishes() {
 #[tokio::test]
 async fn rejects_before_forwarding() {
     let mut f = Fixture::new().await;
+    assert_eq!(f.client.get(&f.base).send().await.unwrap().status(), 404);
     for request in [
         f.client.get(format!("{}/v1/models", f.base)),
         f.client
@@ -1743,6 +2091,17 @@ fn binary_rejects_invalid_backend_configuration_before_discovery() {
     }
     cmd.env("OMLX1_API_KEY", FIRST);
     rejects(&mut cmd, "OMLX1_ENDPOINT");
+    cmd.env("OMLX1_ENDPOINT", endpoint)
+        .env("GATEWAY_USAGE_DIR", "private-missing-directory");
+    rejects(&mut cmd, "GATEWAY_DASHBOARD_PASSWORD");
+    for invalid in [KEY, "private", "passwordpasswordpasswordpassword"] {
+        cmd.env("GATEWAY_DASHBOARD_PASSWORD", invalid);
+        rejects(&mut cmd, "GATEWAY_DASHBOARD_PASSWORD");
+    }
+    cmd.env("GATEWAY_DASHBOARD_PASSWORD", OPERATOR);
+    rejects(&mut cmd, "GATEWAY_USAGE_DIR");
+    cmd.env_remove("GATEWAY_USAGE_DIR")
+        .env_remove("GATEWAY_DASHBOARD_PASSWORD");
     cmd.env("OMLX1_ENDPOINT", endpoint)
         .env("OMLX3_API_KEY", "third-secret")
         .env("OMLX3_ENDPOINT", endpoint);

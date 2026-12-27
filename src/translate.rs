@@ -7,7 +7,7 @@ use reqwest::Response;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-const LIMIT: usize = 4 * 1024 * 1024;
+pub const LIMIT: usize = 4 * 1024 * 1024;
 const MAX_INPUTS: usize = 64;
 const INVALID: &str = "invalid upstream event";
 
@@ -283,7 +283,7 @@ fn response_model<'a>(bytes: &'a [u8], event: Option<&str>) -> Option<&'a RawVal
     Some(reply.model)
 }
 
-pub async fn json_response(response: Response, id: Option<&str>, kind: Inference) -> Option<Body> {
+pub async fn json_response(response: Response, id: Option<&str>, kind: Inference) -> Option<Bytes> {
     let bytes = to_bytes(Body::from_stream(response.bytes_stream()), LIMIT)
         .await
         .ok()?;
@@ -305,12 +305,21 @@ pub async fn json_response(response: Response, id: Option<&str>, kind: Inference
     {
         return None;
     }
-    Some(Body::from(body))
+    Some(body)
 }
 
-pub fn stream(response: Response, id: Option<&str>, kind: Inference) -> Body {
+pub fn stream(
+    response: Response,
+    id: Option<&str>,
+    kind: Inference,
+    mut tracker: Option<crate::usage::Tracker>,
+) -> Body {
+    if let Some(t) = &mut tracker {
+        t.body(response.status(), true);
+    }
     let events = Events {
         response,
+        tracker,
         id: id.map(str::to_owned),
         chunk: Bytes::new(),
         responses: matches!(kind, Inference::Responses { .. }),
@@ -321,6 +330,7 @@ pub fn stream(response: Response, id: Option<&str>, kind: Inference) -> Body {
 
 struct Events {
     response: Response,
+    tracker: Option<crate::usage::Tracker>,
     id: Option<String>,
     chunk: Bytes,
     responses: bool,
@@ -334,11 +344,15 @@ impl Events {
         loop {
             if self.chunk.is_empty() {
                 let Some(chunk) = self.response.chunk().await.map_err(|_| INVALID)? else {
-                    return if event.is_empty() && (!self.responses || self.finished) {
-                        Ok(None)
-                    } else {
-                        Err(INVALID)
-                    };
+                    if !event.is_empty() || (self.responses && !self.finished) {
+                        return Err(INVALID);
+                    }
+                    if self.finished
+                        && let Some(tracker) = self.tracker
+                    {
+                        tracker.complete("success").await;
+                    }
+                    return Ok(None);
                 };
                 self.chunk = chunk;
             }
@@ -391,6 +405,9 @@ impl Events {
             && (data.trim_ascii().is_empty()
                 || (data.trim_ascii() == b"[DONE]" && (!self.responses || self.finished)))
         {
+            if data.trim_ascii() == b"[DONE]" {
+                self.finished = true;
+            }
             return Ok(event.into());
         }
         let range = if self.responses {
@@ -405,12 +422,30 @@ impl Events {
                 return Err(INVALID);
             }
             self.finished = matches!(kind, "response.completed" | "response.incomplete");
+            if let Some(tracker) = &mut self.tracker
+                && tracker.waiting_for_output()
+                && matches!(
+                    kind,
+                    "response.output_text.delta"
+                        | "response.function_call_arguments.delta"
+                        | "response.reasoning_text.delta"
+                )
+                && let Some(value) = crate::parse_object::<serde_json::Value>(&data)
+                && value["delta"].as_str().is_some_and(|s| !s.is_empty())
+            {
+                tracker.first_output();
+            }
             if self.finished
                 || matches!(kind, "response.created" | "response.in_progress")
                 || frame.response.is_some()
             {
                 let raw = frame.response.ok_or(INVALID)?;
                 let model = response_model(raw.get().as_bytes(), Some(kind)).ok_or(INVALID)?;
+                if self.finished
+                    && let Some(tracker) = &mut self.tracker
+                {
+                    tracker.observe(raw.get().as_bytes());
+                }
                 Some(
                     data.subslice_range(model.get().as_bytes())
                         .ok_or(INVALID)?
@@ -420,6 +455,9 @@ impl Events {
                 None
             }
         } else {
+            if let Some(tracker) = &mut self.tracker {
+                tracker.observe(&data);
+            }
             model_range(&data)?
         };
         let result = match (range, self.id.as_deref()) {

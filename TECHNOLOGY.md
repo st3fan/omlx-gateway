@@ -2,7 +2,7 @@
 
 ## Gateway
 
-Use stable Rust and Cargo. Serve HTTP requests with Axum on Tokio and use reqwest for the upstream connection to oMLX. Keep the gateway stateless initially so operators do not need to provision a database.
+Use stable Rust and Cargo. Serve HTTP requests with Axum on Tokio and use reqwest for the upstream connection to oMLX. Keep the gateway stateless by default. For optional local usage history use `rusqlite` with bundled SQLite. No database service is required.
 
 ### Hybrid OpenAI protocol handling
 
@@ -36,7 +36,15 @@ After discovery and listener binding both succeed, the executable always prints 
 
 For each server, print only the hostname parsed from `OMLX<N>_ENDPOINT` and a masked hint such as `key=…7x` showing the last two characters of `OMLX<N>_API_KEY`. Mask the entire key if it has two characters or fewer. Never print any part of `GATEWAY_API_KEY` or a raw endpoint URL. Keep upstream hostnames and key hints confined to this summary. Redact them before sharing logs.
 
-Write one stdout line per request, including rejections, when headers are ready. Limit it to the method, matched route or `unmatched`, status and milliseconds to headers. For routed chat and text completions only, add the escaped catalog ID and the numbered backend label (`omlx1`, `omlx2`, etc.). Never include raw URLs, queries, headers, credentials, addresses, payloads or raw errors. Do not collect metrics or telemetry.
+Write one stdout line per request, including rejections, when headers are ready. Limit it to the method, matched route or `unmatched`, status and milliseconds to headers. For routed chat and text completions only, add the escaped catalog ID and the numbered backend label (`omlx1`, `omlx2`, etc.). Never include raw URLs, queries, headers, credentials, addresses, payloads or raw errors.
+
+### Optional local usage history
+
+Require both `GATEWAY_USAGE_DIR` and a separate strong `GATEWAY_DASHBOARD_PASSWORD`. Only then serve a read-only `GET /` with HTTP Basic authentication for `operator`. Embed the page and its data in a single uncached response. Never expose the dashboard publicly or accept an inference key for it.
+
+Keep one SQLite row per authenticated API call on a dedicated single-writer volume until the operator removes the history. Follow the field allowlist in `OBJECTIVE.md`. Use the matched route and only a catalog-validated public ID. Include discovery and failures, distinguishing stream interruption from HTTP status. Never record the homepage, authentication failures or internal requests. Keep SQLite operations off async workers. Reject unusable storage at startup; warn on the homepage if later writes fail without failing inference. No external telemetry.
+
+Query UTC daily and rolling minute/hour aggregates for the homepage. Send only aggregates to the browser. Count one successful inference per completed reply, including an embedding batch or a valid `incomplete` Responses result. Do not request extra usage, tokenize locally or buffer whole streams. Distinguish missing usage from reported zero. Start a session on first success after startup or after 30 idle minutes per exact public ID. Keep the inactivity timer in memory only.
 
 ## Packaging and distribution
 
@@ -84,7 +92,7 @@ docker build -t omlx-gateway:ci .
 cargo test --locked --test gateway -- --ignored --exact docker_smoke
 ```
 
-The test publishes an ephemeral loopback port and removes the container when it finishes. Keep the test target and name explicit so the live suite stays disabled.
+The test publishes an ephemeral loopback port, recreates the read-only container on the same writable usage volume, and verifies that the operator can read the old counts and add new ones without duplication. It removes the containers and test volume when it finishes. Keep the test target and name explicit so the live suite stays disabled.
 
 ### Live test environment
 
