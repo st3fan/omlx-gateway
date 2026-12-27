@@ -11,9 +11,11 @@ Use Serde and `serde_json` to parse the fields the gateway needs for discovery, 
 Authenticate clients on every public route. Use the configured upstream's credentials for outbound requests. Never forward the client's bearer key or expose upstream addresses and credentials in errors or response headers.
 
 - For `GET /v1/models`, preserve IDs and aliases by default. When a server has a prefix, publish `prefix/original-id`. Check for duplicate public IDs across all advertisements before filtering for chat capability. Preserve metadata such as `model_type` and `max_model_len`.
-- For `POST /v1/chat/completions` and `POST /v1/completions`, require a JSON object with exactly one top-level `model` string. Look up the exact public ID in the merged catalog and reject unknown or ambiguous IDs. Never infer a destination by splitting the ID.
+- For `POST /v1/chat/completions`, `POST /v1/completions` and `POST /v1/responses`, require a JSON object with exactly one top-level `model` string. Look up the exact public ID in the merged catalog and reject unknown or ambiguous IDs. Never infer a destination by splitting the ID.
 - Use the same `llm` and `vlm` catalog for chat and text completions. For text completions, require one string `prompt` and a boolean `stream` if present. Reject batches, token arrays and a separate `suffix`. Leave prompt formatting and generation settings to the client.
 - Forward unprefixed completion requests and successful responses byte for byte. On prefixed routes, replace only the top-level `model` token with the original ID on the request and the client-selected ID on the response, even when oMLX resolves an alias. Preserve other bytes, including tool arguments. Process server-sent events individually, passing through comments, events without `model` and `[DONE]`.
+- Route Responses directly to the same path on the selected `llm` or `vlm` server. Require a boolean `stream` if present. Preserve `store`, including omission, and send `previous_response_id` only to that server. Keep no affinity or conversation state. Log neither the model nor the backend for Responses.
+- Preserve Responses bytes except for prefixed model tokens: top-level `model` in the request and JSON reply, `response.model` in lifecycle events. Limit JSON replies and individual events to 4 MiB. Validate both plain and prefixed replies, including nested errors after HTTP 200. Return a generic 502 for invalid JSON replies. Abort failed or malformed streams without relaying the error. Expect `response.completed` or `response.incomplete` as the terminal event.
 - Route `POST /v1/embeddings` only to unique `embedding` IDs and aliases. Label these IDs `embedding:` in the private startup summary and exclude them from `GET /v1/models` and both completion routes. Accept only a string `model`, one string or 1 to 64 strings in `input`, optional `encoding_format` (`float` or `base64`) and optional positive integer `dimensions`. Reject duplicate fields and unsupported inputs before discovery.
 - Require a JSON embedding list with usage and one indexed vector per input. Check both plain and prefixed replies for errors after keepalives, invalid vectors and the 4 MiB limit. Return a generic 502 on failure. Preserve the original bytes except for the top-level `model`, which must identify the selected public alias even on an unprefixed route. Never log input or vectors.
 - For prefixed chat and all text completions, limit each upstream JSON response or individual stream event to 4 MiB. Check even unprefixed text responses because oMLX can return an error after sending a keepalive with HTTP 200. Return a generic 502 for malformed or oversized responses and upstream error objects. Abort an already started stream on invalid data. Never buffer a whole stream.
@@ -75,7 +77,7 @@ Use the mock servers to exercise cases that are hard to reproduce safely on live
 
 ### Container smoke test
 
-CI also runs the packaged gateway against the same two synthetic servers on the Linux Docker bridge. It checks that unauthenticated discovery fails, the gateway sends each upstream its own key, the authenticated catalog combines both servers' chat models and an unlisted embedding model accepts text. To reproduce on Linux with a local Docker daemon:
+CI also runs the packaged gateway against the same two synthetic servers on the Linux Docker bridge. It checks that unauthenticated discovery fails, the gateway sends each upstream its own key, the authenticated catalog combines both servers' chat models, a prefixed model accepts Responses requests and an unlisted embedding model accepts text. To reproduce on Linux with a local Docker daemon:
 
 ```sh
 docker build -t omlx-gateway:ci .
@@ -86,7 +88,7 @@ The test publishes an ephemeral loopback port and removes the container when it 
 
 ### Live test environment
 
-Use these project environment variables only for authorized tests against the two real oMLX servers. All tests require the endpoints and keys. The prefixed chat test and embedding test also require two distinct, valid prefixes.
+Use these project environment variables only for authorized tests against the two real oMLX servers. All tests require the endpoints and keys. The prefixed chat, Responses and embedding tests also require two distinct, valid prefixes.
 
 | Server | HTTPS endpoint | Upstream API key (secret) | Prefix |
 | --- | --- | --- | --- |
@@ -106,6 +108,9 @@ cargo test --locked --test live -- --ignored --exact two_live_servers --test-thr
 
 # Embeddings only: compare direct and routed float and base64 replies with and without prefixes
 cargo test --locked --test live -- --ignored --exact live_embeddings --test-threads=1
+
+# Responses only: compare direct and prefixed JSON and SSE with a strict schema and store: false
+cargo test --locked --test live -- --ignored --exact live_responses --test-threads=1
 ```
 
 Validate the required variables before sending requests. Report invalid or missing names without values. Each test creates a temporary client key and a loopback listener. Use short synthetic prompts, small output limits, and bounded timeouts. Run inference requests one at a time. Never change server settings or use administrative or model-management endpoints.

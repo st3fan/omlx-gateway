@@ -76,7 +76,7 @@ async fn completion(response: Response) -> Value {
     reply
 }
 
-async fn stream(mut response: Response, model: &Value) {
+async fn read_stream(mut response: Response) -> String {
     assert!(
         response.headers()["content-type"]
             .as_bytes()
@@ -92,7 +92,12 @@ async fn stream(mut response: Response, model: &Value) {
         bytes.extend_from_slice(&chunk);
         chunks += 1;
     }
-    let text = std::str::from_utf8(&bytes).expect("non-UTF8 stream");
+    assert!(chunks > 1, "expected incremental delivery");
+    String::from_utf8(bytes).unwrap_or_else(|_| panic!("non-UTF8 stream"))
+}
+
+async fn stream(response: Response, model: &Value) {
+    let text = read_stream(response).await;
     let mut events = text
         .lines()
         .filter_map(|line| line.strip_prefix("data:").map(str::trim));
@@ -111,7 +116,7 @@ async fn stream(mut response: Response, model: &Value) {
         }
     }
     assert!(saw_model, "stream missing model ID");
-    assert!(chunks > 1 && deltas > 1, "expected incremental chat events");
+    assert!(deltas > 1, "expected incremental chat events");
 }
 
 #[tokio::test]
@@ -144,6 +149,13 @@ struct Advertisement {
     server: usize,
     original: Value,
     public_id: Value,
+}
+
+// Prefer a chat template that honors enable_thinking=false with short output budgets.
+fn is_qwen(m: &&Advertisement) -> bool {
+    m.original["id"]
+        .as_str()
+        .is_some_and(|id| id.to_ascii_lowercase().contains("qwen"))
 }
 
 async fn setup(
@@ -241,6 +253,99 @@ async fn live_embeddings() {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires explicit permission to run Responses inference on both oMLX servers"]
+async fn live_responses() {
+    let (client, servers, gateway, advertised) = setup(&prefixes()).await;
+    for (index, server) in servers.iter().enumerate() {
+        let model = advertised
+            .iter()
+            .filter(|m| {
+                m.server == index
+                    && matches!(m.original["model_type"].as_str(), Some("llm" | "vlm"))
+            })
+            .max_by_key(is_qwen)
+            .expect("no unique chat model");
+        for ((url, key), id, route) in [
+            (server, &model.original["id"], "direct"),
+            (&gateway, &model.public_id, "gateway"),
+        ] {
+            for stream in [false, true] {
+                eprintln!("omlx{}: {route} Responses stream={stream}", index + 1);
+                let request = json!({
+                    "model":id, "input":"Reply with a JSON object with ok set to true.",
+                    "stream":stream, "store":false, "max_output_tokens":64, "temperature":0,
+                    "chat_template_kwargs":{"enable_thinking":false},
+                    "text":{"format":{"type":"json_schema", "name":"check", "strict":true,
+                        "schema":{"type":"object", "properties":{"ok":{"type":"boolean"}},
+                                  "required":["ok"], "additionalProperties":false}}}
+                });
+                let reply = send(
+                    client
+                        .post(format!("{}/v1/responses", url.trim_end_matches('/')))
+                        .bearer_auth(key)
+                        .json(&request),
+                )
+                .await;
+                if route == "gateway" {
+                    assert!(reply.headers()["cache-control"] == "no-store");
+                }
+                let body = if stream {
+                    let text = read_stream(reply).await;
+                    let mut terminal = None;
+                    let mut deltas = String::new();
+                    for data in text.lines().filter_map(|line| line.strip_prefix("data:")) {
+                        if data.trim() == "[DONE]" {
+                            continue;
+                        }
+                        let event: Value =
+                            serde_json::from_str(data).unwrap_or_else(|_| panic!("invalid event"));
+                        if let Some(response) = event.get("response") {
+                            assert!(&response["model"] == id && response["error"].is_null());
+                        }
+                        if event["type"] == "response.output_text.delta" {
+                            deltas.push_str(event["delta"].as_str().expect("missing delta"));
+                        } else if event["type"] == "response.completed" {
+                            terminal = Some(event["response"].clone());
+                        }
+                    }
+                    assert!(
+                        serde_json::from_str::<Value>(&deltas).ok() == Some(json!({"ok":true})),
+                        "invalid streamed output"
+                    );
+                    terminal.expect("missing completed event")
+                } else {
+                    reply
+                        .json::<Value>()
+                        .await
+                        .unwrap_or_else(|_| panic!("invalid response"))
+                };
+                assert!(
+                    &body["model"] == id
+                        && body["status"] == "completed"
+                        && body["error"].is_null()
+                );
+                assert!(
+                    body["usage"]["output_tokens"]
+                        .as_u64()
+                        .is_some_and(|n| n > 0)
+                );
+                let output = body["output"]
+                    .as_array()
+                    .expect("missing output")
+                    .iter()
+                    .find(|item| item["type"] == "message")
+                    .expect("missing message");
+                let text = output["content"][0]["text"].as_str().expect("missing text");
+                assert!(
+                    serde_json::from_str::<Value>(text).ok() == Some(json!({"ok":true})),
+                    "invalid structured output"
+                );
+            }
+        }
+    }
+}
+
 async fn exercise(prefixes: [Option<String>; 2]) {
     let (client, servers, gateway, advertised) = setup(&prefixes).await;
     let expected: Vec<_> = advertised
@@ -262,12 +367,6 @@ async fn exercise(prefixes: [Option<String>; 2]) {
         );
     }
 
-    // Prefer a chat template that honors enable_thinking=false with short output budgets.
-    let is_qwen = |m: &&Advertisement| {
-        m.original["id"]
-            .as_str()
-            .is_some_and(|id| id.to_ascii_lowercase().contains("qwen"))
-    };
     for (index, server) in servers.iter().enumerate() {
         let number = index + 1;
         let selected = expected

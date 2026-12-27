@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/st3fan/omlx-gateway/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/st3fan/omlx-gateway/actions/workflows/ci.yml)
 
-Use one OpenAI-compatible endpoint for model discovery, chat, text completions and [text embeddings](#text-embeddings) across your [oMLX](https://github.com/jundot/omlx) servers. **For local use only. Do not expose the gateway publicly.**
+Use one OpenAI-compatible endpoint for model discovery, chat, [Responses](#responses), text completions and [text embeddings](#text-embeddings) across your [oMLX](https://github.com/jundot/omlx) servers. **For local use only. Do not expose the gateway publicly.**
 
 ## Configuring OpenCode
 
@@ -66,9 +66,44 @@ By default, HTTP works only on loopback, private IPv4 networks (`10.0.0.0/8`, `1
 
 If both servers offer `Qwen3-8B`, the example gives you `MacBookPro/Qwen3-8B` and `MacStudio/Qwen3-8B`. The gateway excludes duplicate IDs.
 
-The gateway checks all servers in parallel at startup and for each valid model list, completion or embedding request. Model and alias changes take effect on the next request. Restart only after changing environment variables. If any server fails discovery, the gateway refuses to start or returns `502` for that request.
+The gateway checks all servers in parallel at startup and for each valid model list or inference request. Model and alias changes take effect on the next request. Restart only after changing environment variables. If any server fails discovery, the gateway refuses to start or returns `502` for that request.
 
 **Redact startup logs before sharing.** They list model IDs, server hostnames and the last two characters of each upstream key. Keys of two characters or fewer stay fully masked.
+
+## Responses
+
+`POST /v1/responses` goes directly to the selected oMLX server's Responses API. Use a chat model ID from `GET /v1/models`, including its prefix if configured. The gateway passes through instructions, input items, tools and structured output schemas. Set `stream=True` to receive server-sent events instead of a single JSON reply.
+
+**Send `store=False` for sensitive input.** The gateway keeps no conversation state and forwards `store` exactly as sent. If you omit it, [oMLX v0.8.9 stores responses by default](https://github.com/jundot/omlx/blob/v0.8.9/omlx/server.py#L9045-L9056). The gateway's `Cache-Control: no-store` header only controls HTTP caching.
+
+With the [client environment](#configuring-opencode) set and the OpenAI Python SDK installed, replace `MacStudio/Qwen3-8B` with your model ID:
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(
+    base_url=os.environ["OMLX_GATEWAY_BASE_URL"],
+    api_key=os.environ["OMLX_GATEWAY_API_KEY"],
+)
+reply = client.responses.create(
+    model="MacStudio/Qwen3-8B",
+    input="Reply with a JSON object with ok set to true.",
+    store=False,
+    text={"format": {
+        "type": "json_schema", "name": "check", "strict": True,
+        "schema": {
+            "type": "object", "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"], "additionalProperties": False,
+        },
+    }},
+)
+print(reply.output_text)
+```
+
+To continue a stored response, use a `model` that still routes to the server holding `previous_response_id`. The gateway never searches other servers for that ID. It supports creation only, with no lookup, deletion or background job management.
+
+Requests, JSON replies and individual stream events each have a 4 MiB limit. A valid `incomplete` response can contain partial output. If the stream closes without `response.completed` or `response.incomplete`, treat it as a failure.
 
 ## Text embeddings
 
@@ -112,7 +147,7 @@ cargo run --release --locked
 
 The examples pin `:0.4.0` for Linux AMD64 and ARM64. Use `:develop` to try the latest build from `main`.
 
-**Version 0.4.0 predates text embeddings, gateway key strength checks and HTTP restrictions.** It ignores `OMLX<N>_ALLOW_HTTP` and permits HTTP to any address. Use a build that includes these checks before relying on them.
+**Version 0.4.0 predates Responses, text embeddings, gateway key strength checks and HTTP restrictions.** It ignores `OMLX<N>_ALLOW_HTTP` and permits HTTP to any address. Use a build that includes these checks before relying on them.
 
 On Docker Desktop, use `host.docker.internal` instead of `127.0.0.1` for oMLX on the host Mac:
 
