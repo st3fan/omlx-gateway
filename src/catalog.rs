@@ -75,17 +75,25 @@ struct Model {
 pub struct Route {
     pub index: usize,
     pub original: Option<String>,
+    embedding: bool,
 }
 
 pub struct Snapshot {
-    pub models: Catalog,
+    models: Catalog,
     routes: HashMap<String, Route>,
     ambiguous: usize,
 }
 
 impl Snapshot {
-    pub fn into_route(mut self, id: &str) -> Option<Route> {
-        self.routes.remove(id)
+    pub fn into_chat_models(mut self) -> Catalog {
+        self.models.data.retain(|m| !self.routes[&m.id].embedding);
+        self.models
+    }
+
+    pub fn into_route(mut self, id: &str, embedding: bool) -> Option<Route> {
+        self.routes
+            .remove(id)
+            .filter(|route| route.embedding == embedding)
     }
 }
 
@@ -108,13 +116,25 @@ pub async fn discover(backends: &[Backend]) -> Result<Snapshot, String> {
                 let public = format!("{prefix}/{}", model.id);
                 std::mem::replace(&mut model.id, public)
             });
-            // Even a non-chat advertisement makes a matching public ID ambiguous.
+            // Even an unsupported model type makes a matching public ID ambiguous.
             let count = counts.entry(model.id.clone()).or_insert(0);
             *count += 1;
             if *count > 1 {
                 routes.remove(&model.id);
-            } else if matches!(model.model_type.as_deref(), Some("llm" | "vlm")) {
-                routes.insert(model.id.clone(), Route { index, original });
+            } else {
+                let embedding = match model.model_type.as_deref() {
+                    Some("llm" | "vlm") => false,
+                    Some("embedding") => true,
+                    _ => continue,
+                };
+                routes.insert(
+                    model.id.clone(),
+                    Route {
+                        index,
+                        original,
+                        embedding,
+                    },
+                );
                 data.push(model);
             }
         }
@@ -133,7 +153,8 @@ pub async fn discover(backends: &[Backend]) -> Result<Snapshot, String> {
 pub fn startup_summary(backends: &[Backend], snapshot: &Snapshot) -> String {
     let mut ids = vec![Vec::new(); backends.len()];
     for model in &snapshot.models.data {
-        ids[snapshot.routes[&model.id].index].push(model.id.as_str());
+        let route = &snapshot.routes[&model.id];
+        ids[route.index].push((model.id.as_str(), route.embedding));
     }
     let ambiguous = snapshot.ambiguous;
     let mut out = format!("oMLX Gateway v{}\n", env!("CARGO_PKG_VERSION"));
@@ -153,8 +174,9 @@ pub fn startup_summary(backends: &[Backend], snapshot: &Snapshot) -> String {
         }
         writeln!(out, "  models={}", models.len()).unwrap();
         total += models.len();
-        for id in models {
-            writeln!(out, "  {id:?}").unwrap();
+        for (id, embedding) in models {
+            let label = if embedding { "embedding: " } else { "" };
+            writeln!(out, "  {label}{id:?}").unwrap();
         }
     }
     if ambiguous > 0 {

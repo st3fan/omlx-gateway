@@ -54,6 +54,43 @@ struct Call {
     body: Bytes,
 }
 
+const VECTOR_REPLY: &str = r#"  {"object":"list", "model":"resolved","data":[{"object":"embedding","index":0,"embedding":[-1.20e-2,0.500]}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#;
+const BASE64_REPLY: &str = r#"{"object":"list","model":"resolved","data":[{"object":"embedding","index":1,"embedding":"AACAPw=="}, {"object":"embedding","index":0,"embedding":"AAAAgA=="}],"usage":{"prompt_tokens":5,"total_tokens":5}}"#;
+
+fn mock_embeddings(request: Value) -> axum::response::Response {
+    let body = match request["input"].as_str() {
+        Some("failed") => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "private-error").into_response();
+        }
+        Some("redirect") => return Redirect::temporary("/v1/models").into_response(),
+        Some("stream") => {
+            return ([("content-type", "text/event-stream")], "private-error").into_response();
+        }
+        Some("late-error") => " \n {\"error\":{\"message\":\"private-error\"}}".into(),
+        Some("bad-base64") => VECTOR_REPLY.replace("[-1.20e-2,0.500]", "\"invalid!\""),
+        Some("bad-vector") => VECTOR_REPLY.replace("0.500", "null"),
+        Some("bad-index") => VECTOR_REPLY.replace("\"index\":0", "\"index\":1"),
+        Some("limit" | "over") => {
+            let size = 4 * 1024 * 1024 + usize::from(request["input"] == "over");
+            VECTOR_REPLY.to_owned() + &" ".repeat(size - VECTOR_REPLY.len())
+        }
+        _ if request["encoding_format"] == "base64" => BASE64_REPLY.into(),
+        _ if request["input"].is_array() => {
+            let mut reply: Value = serde_json::from_str(VECTOR_REPLY).unwrap();
+            reply["data"] = request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(index, _)| json!({"object":"embedding", "index": index, "embedding":[0.25]}))
+                .collect();
+            return Json(reply).into_response();
+        }
+        _ => VECTOR_REPLY.to_owned(),
+    };
+    ([("content-type", "application/json")], body).into_response()
+}
+
 fn mock_completion(
     request: Value,
     key: &'static str,
@@ -215,6 +252,7 @@ impl Fixture {
                 move |headers: HeaderMap, uri: Uri, body: Bytes| async move {
                     let request: Value = serde_json::from_slice(&body).unwrap_or_default();
                     let text = uri.path() == "/v1/completions";
+                    let embeddings = uri.path() == "/v1/embeddings";
                     completions
                         .send(Call {
                             server: number,
@@ -223,13 +261,19 @@ impl Fixture {
                             body,
                         })
                         .unwrap();
-                    mock_completion(request, key, gate, text)
+                    if embeddings {
+                        mock_embeddings(request)
+                    } else {
+                        mock_completion(request, key, gate, text)
+                    }
                 },
             );
             let app = Router::new()
                 .route("/v1/models", list)
                 .route("/v1/chat/completions", complete.clone())
-                .route("/v1/completions", complete);
+                .route("/v1/completions", complete.clone())
+                .route("/v1/embeddings", complete)
+                .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024));
             servers.push(Mock {
                 upstream: server(common::serve_on(app, host).await, key),
                 catalog,
@@ -284,6 +328,12 @@ impl Fixture {
     fn text(&self) -> reqwest::RequestBuilder {
         self.client
             .post(format!("{}/v1/completions", self.base))
+            .bearer_auth(KEY)
+    }
+
+    fn embeddings(&self) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}/v1/embeddings", self.base))
             .bearer_auth(KEY)
     }
 }
@@ -391,13 +441,25 @@ async fn docker_smoke() {
     for mock in &mut servers {
         mock.assert_discovery();
     }
+    let response = client
+        .post(format!("http://{address}/v1/embeddings"))
+        .bearer_auth(KEY)
+        .json(&json!({"model":"embed","input":"private-input"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.text().await.unwrap(),
+        VECTOR_REPLY.replace("resolved", "embed")
+    );
     let logs = docker(&["logs", &container.0]);
     assert!(logs.starts_with(concat!("oMLX Gateway v", env!("CARGO_PKG_VERSION"))));
     assert_eq!(logs.matches("oMLX Gateway").count(), 1);
     assert_eq!(logs.matches(&bridge).count(), 2);
     assert_eq!(logs.matches("key=…et").count(), 2);
-    assert!(logs.contains("Total: models=8  servers=2"));
-    for private in [KEY, FIRST, SECOND, &one, &two] {
+    assert!(logs.contains("Total: models=10  servers=2"));
+    assert!(logs.contains("embedding: \"embed\""));
+    for private in [KEY, FIRST, SECOND, &one, &two, "private-input", "-1.20e-2"] {
         assert!(!logs.contains(private));
     }
 }
@@ -438,7 +500,132 @@ async fn catalog_and_sdk_completions() {
     let result = sdk.completions().create(request).await.unwrap();
     assert_eq!(result.choices[0].text, "  resolved\nπ");
     assert_eq!(f.calls.try_recv().unwrap().uri, "/v1/completions");
+    let request = serde_json::from_value(json!({"model":"embed","input":"Hello"})).unwrap();
+    let reply = sdk.embeddings().create(request).await.unwrap();
+    assert_eq!(reply.model, "embed");
+    assert_eq!(reply.data[0].embedding, [-0.012, 0.5]);
+    assert_eq!(reply.usage.prompt_tokens, 3);
+    let call = f.calls.try_recv().unwrap();
+    assert_eq!(call.uri, "/v1/embeddings");
+    assert_eq!(call.headers["authorization"], "Bearer second-secret");
     assert!(f.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn embeddings_follow_catalog_changes_and_preserve_wire_format() {
+    let mut f = Fixture::with_prefixes([Some("Mac"), None]).await;
+    let raw = r#" { "model":"Mac/org/alias", "input":["Mac/org/alias", "π"], "dimensions":1,"encoding_format":"base64" }"#;
+    let request = f.embeddings().body(raw);
+    let send = || request.try_clone().unwrap().send();
+    for id in ["Mac/small", "Mac/embed", "missing"] {
+        let response = f
+            .embeddings()
+            .json(&json!({"model":id,"input":"hi"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+    }
+    f.servers[0].set_models(vec![model("org/alias", "embedding")]);
+    let response = send().await.unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        response.text().await.unwrap(),
+        BASE64_REPLY.replace("resolved", "Mac/org/alias")
+    );
+    let call = f.calls.try_recv().unwrap();
+    assert_eq!(call.server, 1);
+    assert_eq!(call.headers["authorization"], "Bearer first-secret");
+    assert_eq!(call.body, raw.replacen("Mac/org/alias", "org/alias", 1));
+    for kind in ["llm", "embedding", "reranker"] {
+        f.servers[1].set_models(vec![model("Mac/org/alias", kind)]);
+        assert_eq!(send().await.unwrap().status(), 404);
+    }
+    f.servers[0].set_models(vec![]);
+    f.servers[1].set_models(vec![model("Mac/org/alias", "embedding")]);
+    assert_eq!(send().await.unwrap().status(), 200);
+    let call = f.calls.try_recv().unwrap();
+    assert_eq!(call.server, 2);
+    assert_eq!(call.body, raw);
+    f.servers[1].set_models(vec![model("Mac/org/alias", "vlm")]);
+    assert_eq!(send().await.unwrap().status(), 404);
+    assert!(f.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn embeddings_validate_before_discovery_and_bound_requests() {
+    let mut f = Fixture::new().await;
+    let send = |body: String| f.embeddings().body(body).send();
+    for fields in [
+        r#""input":"x","input":"ok""#,
+        r#""input":"x","model":"embed""#,
+        r#""input":"x","dimensions":1,"dimensions":2"#,
+        r#""dimensions":1"#,
+        r#""input":[]"#,
+        r#""input":[1,2]"#,
+        r#""input":["x",null]"#,
+        r#""input":null"#,
+        r#""input":"x","items":[]"#,
+        r#""input":"x","stream":false"#,
+        r#""input":"x","user":"a""#,
+        r#""input":"x","dimensions":0"#,
+        r#""input":"x","dimensions":1.5"#,
+        r#""input":"x","dimensions":null"#,
+        r#""input":"x","encoding_format":null"#,
+        r#""input":"x","encoding_format":"int8""#,
+    ] {
+        let body = format!(r#"{{"model":"embed",{fields}}}"#);
+        assert_eq!(send(body).await.unwrap().status(), 400, "{fields}");
+    }
+    let batch = |n| json!({"model":"embed","input":vec!["x"; n]}).to_string();
+    assert_eq!(send(batch(65)).await.unwrap().status(), 400);
+    let raw = r#"{"model":"embed","input":"Hi","encoding_format":"float"}"#;
+    let limit = 4 * 1024 * 1024;
+    let full = raw.to_owned() + &" ".repeat(limit - raw.len());
+    assert_eq!(send(format!("{full} ")).await.unwrap().status(), 413);
+    for mock in &mut f.servers {
+        assert!(mock.discovery.try_recv().is_err());
+    }
+    assert!(f.calls.try_recv().is_err());
+    for valid in [full, batch(64)] {
+        let response = f.embeddings().body(valid).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        for mock in &mut f.servers {
+            mock.assert_discovery();
+        }
+    }
+}
+
+#[tokio::test]
+async fn embeddings_check_json_even_without_a_prefix() {
+    for (prefix, id) in [(None, "embed"), (Some("Studio"), "Studio/embed")] {
+        let f = Fixture::with_prefixes([None, prefix]).await;
+        let request = |input| f.embeddings().json(&json!({"model":id,"input":input}));
+        for input in [
+            "failed",
+            "redirect",
+            "stream",
+            "late-error",
+            "bad-vector",
+            "bad-index",
+            "over",
+        ] {
+            let response = request(input).send().await.unwrap();
+            assert_eq!(response.status(), 502);
+            assert!(!response.text().await.unwrap().contains("private-error"));
+        }
+        let invalid = json!({"model":id,"input":"bad-base64","encoding_format":"base64"});
+        let response = f.embeddings().json(&invalid).send().await.unwrap();
+        assert_eq!(response.status(), 502);
+        let response = request("limit").send().await.unwrap();
+        // The longer public ID would make the outgoing JSON exceed 4 MiB.
+        assert_eq!(response.status(), if prefix.is_some() { 502 } else { 200 });
+        let response = request("hello").send().await.unwrap();
+        assert_eq!(
+            response.text().await.unwrap(),
+            VECTOR_REPLY.replace("resolved", id)
+        );
+    }
 }
 
 #[tokio::test]
@@ -507,6 +694,7 @@ async fn live_catalog_failure_and_recovery() {
             f.models(),
             f.chat().json(&chat),
             f.text().json(&json!({"model":"small","prompt":"Hi"})),
+            f.embeddings().json(&json!({"model":"embed","input":"Hi"})),
         ] {
             let response = request.send().await.unwrap();
             assert_eq!(response.status(), 502);
@@ -827,6 +1015,14 @@ async fn raw_routing_and_errors() {
     assert!(!call.headers.contains_key("x-private"));
     assert_eq!(call.headers["authorization"], "Bearer first-secret");
     assert_eq!(call.body, raw);
+    let response = f
+        .embeddings()
+        .json(&json!({"model":"embed","input":"private-input"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(f.calls.try_recv().unwrap().server, 2);
     assert!(f.calls.try_recv().is_err());
 }
 
@@ -847,6 +1043,7 @@ fn stdout_contains_only_request_summaries() {
         "http://",
         "nested",
         "resolved",
+        "-1.20e-2",
     ] {
         assert!(!stdout.contains(secret));
     }
@@ -854,7 +1051,7 @@ fn stdout_contains_only_request_summaries() {
         .lines()
         .filter(|line| line.contains("headers_ms="))
         .collect();
-    assert_eq!(lines.len(), 6);
+    assert_eq!(lines.len(), 7);
     assert!(lines[0].contains("POST /v1/chat/completions status=200 headers_ms="));
     assert!(lines[0].ends_with(r#"model="alias\nquoted\"" backend=omlx1"#));
     assert!(lines[1].ends_with("model=\"big\" backend=omlx2"));
@@ -862,6 +1059,8 @@ fn stdout_contains_only_request_summaries() {
     assert!(lines[4].contains("GET unmatched status=404 headers_ms="));
     assert!(lines[5].contains("POST /v1/completions status=200 headers_ms="));
     assert!(lines[5].ends_with("model=\"small\" backend=omlx1"));
+    assert!(lines[6].starts_with("POST /v1/embeddings status=200 headers_ms="));
+    assert_eq!(lines[6].split_whitespace().count(), 4);
 }
 
 #[tokio::test]
@@ -911,6 +1110,9 @@ async fn rejects_before_forwarding() {
     for request in [
         f.client.get(format!("{}/v1/models", f.base)),
         f.client
+            .post(format!("{}/v1/embeddings", f.base))
+            .body(r#"{"model":"embed","input":"Hi"}"#),
+        f.client
             .post(format!("{}/v1/completions", f.base))
             .body(r#"{"model":"small","prompt":"Hi"}"#),
         f.client
@@ -935,6 +1137,7 @@ async fn rejects_before_forwarding() {
     for request in [
         f.client.head(&models),
         f.client.post(&models),
+        f.client.get(format!("{}/v1/embeddings", f.base)),
         f.client.get(format!("{}/v1/completions", f.base)),
         f.client.get(format!("{}/v1/chat/completions", f.base)),
     ] {
