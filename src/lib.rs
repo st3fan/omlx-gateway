@@ -163,7 +163,7 @@ async fn infer(
                 "Expected one model ID, one string prompt, no suffix and an optional boolean stream"
             }
             EMBEDDINGS => {
-                "Expected model, 1 to 64 text inputs and optional encoding_format and dimensions"
+                "Expected model and 1 to 64 text inputs. Optional fields: encoding_format, dimensions, truncation (boolean)"
             }
             RESPONSES => "Expected one model ID and an optional boolean stream",
             _ => "Expected a JSON object with one model ID",

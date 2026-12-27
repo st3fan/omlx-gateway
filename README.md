@@ -118,7 +118,11 @@ curl --fail-with-body "$OMLX_GATEWAY_BASE_URL/embeddings" \
   -d '{"model":"MacStudio/embed","input":["first snippet","second snippet"],"encoding_format":"float"}'
 ```
 
-`POST /v1/embeddings` accepts only `model`, `input` (one string or an array of 1 to 64 strings), optional `encoding_format` (`float` by default or `base64`) and optional `dimensions` (a positive integer). The gateway rejects duplicate fields, token arrays, media, `items`, `stream` and all other parameters. It stores no vectors or index.
+`POST /v1/embeddings` requires `model` and `input` (one string or an array of 1 to 64 strings). Optional fields are `encoding_format` (`float` by default or `base64`), `dimensions` (a positive integer) and `truncation` (a boolean). The gateway rejects duplicate fields, token arrays, media, `max_length`, `items`, `stream` and all other parameters. It stores no vectors or index.
+
+To ask oMLX to keep the end of each input, add `"truncation": false` to the request above. This oMLX extension requires a gateway build newer than v0.5.0. Unlike the Responses API's `"auto"` or `"disabled"`, it takes `true` or `false`. The gateway forwards the flag unchanged and leaves it out if you omit it. [oMLX v0.8.9 defaults to `true`](https://github.com/jundot/omlx/blob/v0.8.9/omlx/api/embedding_models.py#L86-L89).
+
+Keep inputs within the model's context window. Disabling truncation can increase memory use, and some model processors still clip text. Do not rely on a specific HTTP error for oversized inputs.
 
 Both request and response bodies are limited to 4 MiB. A large batch of high-dimensional vectors can exceed the response limit even for short inputs. Try a smaller batch if you get `413` for an oversized request or `502` for an oversized reply.
 

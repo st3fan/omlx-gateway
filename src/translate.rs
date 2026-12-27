@@ -56,6 +56,8 @@ struct EmbeddingRequest<'a> {
     encoding_format: Option<String>,
     #[serde(default, rename = "dimensions", deserialize_with = "present_value")]
     _dimensions: Option<std::num::NonZeroU32>,
+    #[serde(default, rename = "truncation", deserialize_with = "present_value")]
+    _truncation: Option<bool>,
 }
 
 // Stop at the batch limit instead of allocating a Vec for every string in a 4 MiB body.
