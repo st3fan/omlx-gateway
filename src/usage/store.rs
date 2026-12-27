@@ -53,7 +53,8 @@ impl History {
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        db.busy_timeout(Duration::ZERO)?;
+        // Let short-lived readers finish before deferring a write until the next call.
+        db.busy_timeout(Duration::from_millis(25))?;
         db.execute_batch(
             "PRAGMA temp_store = MEMORY;
              CREATE TABLE IF NOT EXISTS calls (
