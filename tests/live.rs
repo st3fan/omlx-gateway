@@ -123,6 +123,10 @@ async fn two_live_servers() {
 #[tokio::test]
 #[ignore = "requires explicit permission to run inference on both oMLX servers with prefixes"]
 async fn two_live_servers_with_prefixes() {
+    exercise(prefixes()).await;
+}
+
+fn prefixes() -> [Option<String>; 2] {
     let prefixes = ["OMLX1_PREFIX", "OMLX2_PREFIX"].map(|name| {
         let prefix = env::var(name).unwrap_or_default();
         assert!(!prefix.is_empty(), "missing: {name}");
@@ -132,16 +136,19 @@ async fn two_live_servers_with_prefixes() {
         prefixes[0] != prefixes[1],
         "OMLX1_PREFIX and OMLX2_PREFIX must differ"
     );
-    exercise(prefixes).await;
+    prefixes
 }
 
+#[derive(Clone)]
 struct Advertisement {
     server: usize,
     original: Value,
     public_id: Value,
 }
 
-async fn exercise(prefixes: [Option<String>; 2]) {
+async fn setup(
+    prefixes: &[Option<String>; 2],
+) -> (Client, [Server; 2], Server, Vec<Advertisement>) {
     let servers = environment();
     let client = Client::builder()
         .no_proxy()
@@ -152,7 +159,7 @@ async fn exercise(prefixes: [Option<String>; 2]) {
     let key = format!("{:032x}", rand::random::<u128>());
     let upstreams = servers
         .iter()
-        .zip(&prefixes)
+        .zip(prefixes)
         .map(|((endpoint, key), prefix)| omlx_gateway::Upstream {
             endpoint: endpoint.clone(),
             key: key.clone(),
@@ -176,16 +183,69 @@ async fn exercise(prefixes: [Option<String>; 2]) {
             });
         }
     }
-    let expected: Vec<_> = advertised
+    let unique = advertised
         .iter()
         .filter(|m| {
-            matches!(m.original["model_type"].as_str(), Some("llm" | "vlm"))
-                && advertised
-                    .iter()
-                    .filter(|other| other.public_id == m.public_id)
-                    .count()
-                    == 1
+            advertised
+                .iter()
+                .filter(|other| other.public_id == m.public_id)
+                .count()
+                == 1
         })
+        .cloned()
+        .collect();
+    (client, servers, gateway, unique)
+}
+
+#[tokio::test]
+#[ignore = "requires explicit permission to run live embedding inference"]
+async fn live_embeddings() {
+    for labels in [[None, None], prefixes()] {
+        let (client, servers, gateway, advertised) = setup(&labels).await;
+        let model = advertised
+            .iter()
+            .find(|m| m.original["model_type"] == "embedding")
+            .expect("no unique embedding model");
+        assert!(
+            models(&client, &gateway)
+                .await
+                .iter()
+                .all(|m| m["id"] != model.public_id)
+        );
+        for (encoding, input, count) in [
+            ("float", json!("hello"), 1),
+            ("base64", json!(["hello", "world"]), 2),
+        ] {
+            let request = |(url, key): &Server, id: &Value| {
+                client.post(format!("{}/v1/embeddings", url.trim_end_matches('/')))
+                .bearer_auth(key).json(&json!({"model":id, "input":input, "encoding_format":encoding, "dimensions":16}))
+            };
+            let direct = send(request(&servers[model.server], &model.original["id"])).await;
+            let routed = send(request(&gateway, &model.public_id)).await;
+            assert!(routed.headers()["cache-control"] == "no-store");
+            let direct = direct
+                .json::<Value>()
+                .await
+                .unwrap_or_else(|_| panic!("invalid direct embeddings"));
+            let body = routed
+                .json::<Value>()
+                .await
+                .unwrap_or_else(|_| panic!("invalid routed embeddings"));
+            assert!(body["object"] == "list" && body["model"] == model.public_id);
+            assert!(body["data"].as_array().is_some_and(|v| v.len() == count));
+            assert!(
+                body["data"] == direct["data"] && body["usage"] == direct["usage"],
+                "direct and routed embeddings differ"
+            );
+        }
+    }
+}
+
+async fn exercise(prefixes: [Option<String>; 2]) {
+    let (client, servers, gateway, advertised) = setup(&prefixes).await;
+    let expected: Vec<_> = advertised
+        .iter()
+        .filter(|m| matches!(m.original["model_type"].as_str(), Some("llm" | "vlm")))
         .collect();
     let actual = models(&client, &gateway).await;
     assert!(expected.len() == actual.len());

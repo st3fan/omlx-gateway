@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 axum = "0.8"
+base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 ipnet = "2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
@@ -17,6 +18,6 @@ url = "2"
 zxcvbn = { version = "3.1.2", default-features = false }
 
 [dev-dependencies]
-async-openai = { version = "0.43", default-features = false, features = ["model", "chat-completion", "completions"] }
+async-openai = { version = "0.43", default-features = false, features = ["model", "chat-completion", "completions", "embedding"] }
 rand = "0.9"
 tokio-stream = "0.1"

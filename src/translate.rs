@@ -1,13 +1,22 @@
 use std::ops::Range;
 
 use axum::body::{Body, Bytes, to_bytes};
+use base64::{Engine, prelude::BASE64_STANDARD};
 use futures_util::stream::try_unfold;
 use reqwest::Response;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 const LIMIT: usize = 4 * 1024 * 1024;
+const MAX_INPUTS: usize = 64;
 const INVALID: &str = "invalid upstream event";
+
+#[derive(Clone, Copy)]
+pub enum Inference {
+    Chat,
+    Text,
+    Embeddings { inputs: usize, base64: bool },
+}
 
 #[derive(Deserialize)]
 struct ChatRequest<'a> {
@@ -28,6 +37,50 @@ struct TextRequest<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmbeddingRequest<'a> {
+    #[serde(borrow)]
+    model: &'a RawValue,
+    #[serde(deserialize_with = "count_inputs")]
+    input: usize,
+    #[serde(default, deserialize_with = "present_value")]
+    encoding_format: Option<String>,
+    #[serde(default, rename = "dimensions", deserialize_with = "present_value")]
+    _dimensions: Option<std::num::NonZeroU32>,
+}
+
+// Stop at the batch limit instead of allocating a Vec for every string in a 4 MiB body.
+fn count_inputs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    struct Inputs;
+    impl<'de> serde::de::Visitor<'de> for Inputs {
+        type Value = usize;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a string or a batch of 1 to 64 strings")
+        }
+
+        fn visit_str<E>(self, _: &str) -> Result<usize, E> {
+            Ok(1)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+            let mut count = 0;
+            while seq.next_element::<String>()?.is_some() {
+                count += 1;
+                if count > MAX_INPUTS {
+                    break;
+                }
+            }
+            if !(1..=MAX_INPUTS).contains(&count) {
+                return Err(serde::de::Error::invalid_length(count, &self));
+            }
+            Ok(count)
+        }
+    }
+    d.deserialize_any(Inputs)
+}
+
+#[derive(Deserialize)]
 struct Completion<'a> {
     #[serde(borrow, default, deserialize_with = "present_value")]
     model: Option<&'a RawValue>,
@@ -35,26 +88,45 @@ struct Completion<'a> {
 }
 
 // Distinguish an absent field from an explicit JSON null.
-fn present_value<'de, D: serde::Deserializer<'de>>(
+fn present_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
-) -> Result<Option<&'de RawValue>, D::Error> {
-    <&RawValue>::deserialize(d).map(Some)
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 // Borrow the actual JSON token so identical strings elsewhere in the body stay untouched.
-pub fn request_model(bytes: &[u8], text: bool) -> Option<(String, Range<usize>)> {
-    let raw = if text {
-        let request = crate::parse_object::<TextRequest>(bytes)?;
-        if !request.prompt.get().starts_with('"') || request.suffix.is_some() {
-            return None;
+pub fn request_model(bytes: &[u8], path: &str) -> Option<(String, Range<usize>, Inference)> {
+    let (raw, kind) = match path {
+        crate::EMBEDDINGS => {
+            let request = crate::parse_object::<EmbeddingRequest>(bytes)?;
+            let base64 = match request.encoding_format.as_deref() {
+                None | Some("float") => false,
+                Some("base64") => true,
+                _ => return None,
+            };
+            (
+                request.model,
+                Inference::Embeddings {
+                    inputs: request.input,
+                    base64,
+                },
+            )
         }
-        request.model
-    } else {
-        crate::parse_object::<ChatRequest>(bytes)?.model
+        crate::TEXT_COMPLETIONS => {
+            let request = crate::parse_object::<TextRequest>(bytes)?;
+            if !request.prompt.get().starts_with('"') || request.suffix.is_some() {
+                return None;
+            }
+            (request.model, Inference::Text)
+        }
+        _ => (
+            crate::parse_object::<ChatRequest>(bytes)?.model,
+            Inference::Chat,
+        ),
     };
     let id = serde_json::from_str(raw.get()).ok()?;
     let range = bytes.subslice_range(raw.get().as_bytes())?;
-    Some((id, range.into()))
+    Some((id, range.into(), kind))
 }
 
 fn model_range(bytes: &[u8]) -> Result<Option<Range<usize>>, &'static str> {
@@ -80,15 +152,95 @@ pub fn replace(bytes: &[u8], range: Range<usize>, id: &str) -> Bytes {
     result.into()
 }
 
-pub async fn completion(response: Response, id: Option<&str>) -> Option<Body> {
+#[derive(Deserialize)]
+struct EmbeddingList<'a> {
+    object: String,
+    #[serde(borrow)]
+    model: &'a RawValue,
+    #[serde(borrow)]
+    data: Vec<&'a RawValue>,
+    #[serde(borrow)]
+    usage: &'a RawValue,
+    error: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct Usage {
+    prompt_tokens: u64,
+    total_tokens: u64,
+}
+
+#[derive(Deserialize)]
+struct Embedding<'a> {
+    object: String,
+    index: usize,
+    #[serde(borrow)]
+    embedding: &'a RawValue,
+}
+
+// Validate one vector at a time. Forward the original bytes, including number spellings.
+fn embedding_model_range(bytes: &[u8], inputs: usize, base64: bool) -> Option<Range<usize>> {
+    let list = crate::parse_object::<EmbeddingList>(bytes)?;
+    let usage = crate::parse_object::<Usage>(list.usage.get().as_bytes())?;
+    if list.error.is_some()
+        || list.object != "list"
+        || list.data.len() != inputs
+        || usage.total_tokens < usage.prompt_tokens
+        || serde_json::from_str::<String>(list.model.get())
+            .ok()?
+            .trim()
+            .is_empty()
+    {
+        return None;
+    }
+    let mut seen = [false; MAX_INPUTS];
+    let mut width = None;
+    for raw in list.data {
+        let item = crate::parse_object::<Embedding>(raw.get().as_bytes())?;
+        if item.object != "embedding" || item.index >= inputs || seen[item.index] {
+            return None;
+        }
+        seen[item.index] = true;
+        let vector = item.embedding.get();
+        let len = if base64 {
+            let data = BASE64_STANDARD
+                .decode(serde_json::from_str::<String>(vector).ok()?)
+                .ok()?;
+            let (floats, remainder) = data.as_chunks::<4>();
+            if !remainder.is_empty() || !floats.iter().all(|&f| f32::from_le_bytes(f).is_finite()) {
+                return None;
+            }
+            floats.len()
+        } else {
+            let values = serde_json::from_str::<Vec<f32>>(vector).ok()?;
+            if !values.iter().all(|x| x.is_finite()) {
+                return None;
+            }
+            values.len()
+        };
+        if len == 0 || width.replace(len).is_some_and(|old| old != len) {
+            return None;
+        }
+    }
+    Some(bytes.subslice_range(list.model.get().as_bytes())?.into())
+}
+
+pub async fn json_response(response: Response, id: Option<&str>, kind: Inference) -> Option<Body> {
     let bytes = to_bytes(Body::from_stream(response.bytes_stream()), LIMIT)
         .await
         .ok()?;
-    let range = model_range(&bytes).ok()??;
-    Some(Body::from(match id {
+    let range = match kind {
+        Inference::Embeddings { inputs, base64 } => embedding_model_range(&bytes, inputs, base64)?,
+        _ => model_range(&bytes).ok()??,
+    };
+    let body = match id {
         Some(id) => replace(&bytes, range, id),
         None => bytes,
-    }))
+    };
+    if matches!(kind, Inference::Embeddings { .. }) && body.len() > LIMIT {
+        return None;
+    }
+    Some(Body::from(body))
 }
 
 pub fn stream(response: Response, id: Option<&str>) -> Body {

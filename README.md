@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/st3fan/omlx-gateway/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/st3fan/omlx-gateway/actions/workflows/ci.yml)
 
-Use one OpenAI-compatible endpoint for model discovery, chat and text completions across your [oMLX](https://github.com/jundot/omlx) servers. **For local use only. Do not expose the gateway publicly.**
+Use one OpenAI-compatible endpoint for model discovery, chat, text completions and [text embeddings](#text-embeddings) across your [oMLX](https://github.com/jundot/omlx) servers. **For local use only. Do not expose the gateway publicly.**
 
 ## Configuring OpenCode
 
@@ -66,9 +66,26 @@ By default, HTTP works only on loopback, private IPv4 networks (`10.0.0.0/8`, `1
 
 If both servers offer `Qwen3-8B`, the example gives you `MacBookPro/Qwen3-8B` and `MacStudio/Qwen3-8B`. The gateway excludes duplicate IDs.
 
-The gateway checks all servers in parallel at startup and for each model list or completion request. Model and alias changes take effect on the next request. Restart only after changing environment variables. If any server fails discovery, the gateway refuses to start or returns `502` for that request.
+The gateway checks all servers in parallel at startup and for each valid model list, completion or embedding request. Model and alias changes take effect on the next request. Restart only after changing environment variables. If any server fails discovery, the gateway refuses to start or returns `502` for that request.
 
 **Redact startup logs before sharing.** They list model IDs, server hostnames and the last two characters of each upstream key. Keys of two characters or fewer stay fully masked.
+
+## Text embeddings
+
+Point your indexer at the same `/v1` base URL and use the same gateway key as your chat client. Set the model ID explicitly. Look for `embedding:` in the private startup summary and use the full ID, including any server prefix. `GET /v1/models` lists only chat models to keep embedding models out of chat pickers. Clients that require automatic embedding discovery cannot use this route.
+
+With the [client environment](#configuring-opencode) set, replace `MacStudio/embed` with your embedding ID:
+
+```sh
+curl --fail-with-body "$OMLX_GATEWAY_BASE_URL/embeddings" \
+  -H "Authorization: Bearer $OMLX_GATEWAY_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"MacStudio/embed","input":["first snippet","second snippet"],"encoding_format":"float"}'
+```
+
+`POST /v1/embeddings` accepts only `model`, `input` (one string or an array of 1 to 64 strings), optional `encoding_format` (`float` by default or `base64`) and optional `dimensions` (a positive integer). The gateway rejects duplicate fields, token arrays, media, `items`, `stream` and all other parameters. It stores no vectors or index.
+
+Both request and response bodies are limited to 4 MiB. A large batch of high-dimensional vectors can exceed the response limit even for short inputs. Try a smaller batch if you get `413` for an oversized request or `502` for an oversized reply.
 
 ## Managing API keys
 
@@ -95,7 +112,7 @@ cargo run --release --locked
 
 The examples pin `:0.4.0` for Linux AMD64 and ARM64. Use `:develop` to try the latest build from `main`.
 
-**Version 0.4.0 predates the gateway key strength checks and HTTP restrictions.** It ignores `OMLX<N>_ALLOW_HTTP` and permits HTTP to any address. Use a build that includes these checks before relying on them.
+**Version 0.4.0 predates text embeddings, gateway key strength checks and HTTP restrictions.** It ignores `OMLX<N>_ALLOW_HTTP` and permits HTTP to any address. Use a build that includes these checks before relying on them.
 
 On Docker Desktop, use `host.docker.internal` instead of `127.0.0.1` for oMLX on the host Mac:
 
