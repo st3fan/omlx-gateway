@@ -823,6 +823,28 @@ async fn embeddings_follow_catalog_changes_and_preserve_wire_format() {
 }
 
 #[tokio::test]
+async fn embeddings_preserve_truncation_without_retrying() {
+    for (prefix, id) in [(None, "embed"), (Some("Studio"), "Studio/embed")] {
+        let mut f = Fixture::with_prefixes([None, prefix]).await;
+        for (fields, status) in [
+            (r#""input":"short text""#, 200),
+            (r#""input":"short text", "truncation":true"#, 200),
+            (r#""input":["Studio/embed","π"], "truncation":false"#, 200),
+            (r#""input":"failed", "truncation":false"#, 502),
+        ] {
+            let raw = format!(r#" {{ "model":"{id}", {fields} }} "#);
+            let response = f.embeddings().body(raw).send().await.unwrap();
+            assert_eq!(response.status(), status);
+            assert!(!response.text().await.unwrap().contains("private-error"));
+            let call = f.calls.try_recv().unwrap();
+            assert_eq!(call.server, 2);
+            assert_eq!(call.body, format!(r#" {{ "model":"embed", {fields} }} "#));
+            assert!(f.calls.try_recv().is_err());
+        }
+    }
+}
+
+#[tokio::test]
 async fn embeddings_validate_before_discovery_and_bound_requests() {
     let mut f = Fixture::new().await;
     let send = |body: String| f.embeddings().body(body).send();
@@ -837,6 +859,13 @@ async fn embeddings_validate_before_discovery_and_bound_requests() {
         r#""input":null"#,
         r#""input":"x","items":[]"#,
         r#""input":"x","stream":false"#,
+        r#""input":"x","max_length":128"#,
+        r#""input":"x","truncation":false,"truncation":true"#,
+        r#""input":"x","truncation":null"#,
+        r#""input":"x","truncation":0"#,
+        r#""input":"x","truncation":"false""#,
+        r#""input":"x","truncation":[]"#,
+        r#""input":"x","truncation":{}"#,
         r#""input":"x","user":"a""#,
         r#""input":"x","dimensions":0"#,
         r#""input":"x","dimensions":1.5"#,

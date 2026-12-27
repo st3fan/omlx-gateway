@@ -224,13 +224,22 @@ async fn live_embeddings() {
                 .iter()
                 .all(|m| m["id"] != model.public_id)
         );
-        for (encoding, input, count) in [
-            ("float", json!("hello"), 1),
-            ("base64", json!(["hello", "world"]), 2),
+        for (encoding, input, count, truncation) in [
+            ("float", json!("hello"), 1, None),
+            ("float", json!("hello"), 1, Some(false)),
+            ("base64", json!(["hello", "world"]), 2, Some(true)),
+            ("base64", json!(["hello", "world"]), 2, Some(false)),
         ] {
             let request = |(url, key): &Server, id: &Value| {
-                client.post(format!("{}/v1/embeddings", url.trim_end_matches('/')))
-                .bearer_auth(key).json(&json!({"model":id, "input":input, "encoding_format":encoding, "dimensions":16}))
+                let mut body =
+                    json!({"model":id, "input":input, "encoding_format":encoding, "dimensions":16});
+                if let Some(flag) = truncation {
+                    body["truncation"] = json!(flag);
+                }
+                client
+                    .post(format!("{}/v1/embeddings", url.trim_end_matches('/')))
+                    .bearer_auth(key)
+                    .json(&body)
             };
             let direct = send(request(&servers[model.server], &model.original["id"])).await;
             let routed = send(request(&gateway, &model.public_id)).await;
