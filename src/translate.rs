@@ -16,12 +16,21 @@ pub enum Inference {
     Chat,
     Text,
     Embeddings { inputs: usize, base64: bool },
+    Responses { stream: bool },
 }
 
 #[derive(Deserialize)]
 struct ChatRequest<'a> {
     #[serde(borrow)]
     model: &'a RawValue,
+}
+
+#[derive(Deserialize)]
+struct ResponsesRequest<'a> {
+    #[serde(borrow)]
+    model: &'a RawValue,
+    #[serde(default)]
+    stream: bool,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +106,15 @@ fn present_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 // Borrow the actual JSON token so identical strings elsewhere in the body stay untouched.
 pub fn request_model(bytes: &[u8], path: &str) -> Option<(String, Range<usize>, Inference)> {
     let (raw, kind) = match path {
+        crate::RESPONSES => {
+            let request = crate::parse_object::<ResponsesRequest>(bytes)?;
+            (
+                request.model,
+                Inference::Responses {
+                    stream: request.stream,
+                },
+            )
+        }
         crate::EMBEDDINGS => {
             let request = crate::parse_object::<EmbeddingRequest>(bytes)?;
             let base64 = match request.encoding_format.as_deref() {
@@ -225,29 +243,76 @@ fn embedding_model_range(bytes: &[u8], inputs: usize, base64: bool) -> Option<Ra
     Some(bytes.subslice_range(list.model.get().as_bytes())?.into())
 }
 
+#[derive(Deserialize)]
+struct ResponseObject<'a> {
+    object: String,
+    id: String,
+    status: String,
+    error: Option<serde::de::IgnoredAny>,
+    #[serde(borrow)]
+    model: &'a RawValue,
+    #[serde(borrow)]
+    output: &'a RawValue,
+}
+
+// JSON replies and lifecycle events carry the same response object. Only the
+// latter may still be in progress. Never inspect model fields inside output.
+fn response_model<'a>(bytes: &'a [u8], event: Option<&str>) -> Option<&'a RawValue> {
+    let reply = crate::parse_object::<ResponseObject>(bytes)?;
+    let valid_status = match event {
+        None => matches!(reply.status.as_str(), "completed" | "incomplete"),
+        Some("response.created" | "response.in_progress") => reply.status == "in_progress",
+        Some("response.completed") => reply.status == "completed",
+        Some("response.incomplete") => reply.status == "incomplete",
+        _ => false,
+    };
+    if !valid_status
+        || reply.error.is_some()
+        || reply.object != "response"
+        || reply.id.trim().is_empty()
+        || !reply.output.get().starts_with('[')
+        || serde_json::from_str::<String>(reply.model.get())
+            .ok()?
+            .trim()
+            .is_empty()
+    {
+        return None;
+    }
+    Some(reply.model)
+}
+
 pub async fn json_response(response: Response, id: Option<&str>, kind: Inference) -> Option<Body> {
     let bytes = to_bytes(Body::from_stream(response.bytes_stream()), LIMIT)
         .await
         .ok()?;
     let range = match kind {
         Inference::Embeddings { inputs, base64 } => embedding_model_range(&bytes, inputs, base64)?,
+        Inference::Responses { .. } => bytes
+            .subslice_range(response_model(&bytes, None)?.get().as_bytes())?
+            .into(),
         _ => model_range(&bytes).ok()??,
     };
     let body = match id {
         Some(id) => replace(&bytes, range, id),
         None => bytes,
     };
-    if matches!(kind, Inference::Embeddings { .. }) && body.len() > LIMIT {
+    if matches!(
+        kind,
+        Inference::Embeddings { .. } | Inference::Responses { .. }
+    ) && body.len() > LIMIT
+    {
         return None;
     }
     Some(Body::from(body))
 }
 
-pub fn stream(response: Response, id: Option<&str>) -> Body {
+pub fn stream(response: Response, id: Option<&str>, kind: Inference) -> Body {
     let events = Events {
         response,
         id: id.map(str::to_owned),
         chunk: Bytes::new(),
+        responses: matches!(kind, Inference::Responses { .. }),
+        finished: false,
     };
     Body::from_stream(try_unfold(events, Events::next))
 }
@@ -256,6 +321,8 @@ struct Events {
     response: Response,
     id: Option<String>,
     chunk: Bytes,
+    responses: bool,
+    finished: bool,
 }
 
 impl Events {
@@ -265,7 +332,7 @@ impl Events {
         loop {
             if self.chunk.is_empty() {
                 let Some(chunk) = self.response.chunk().await.map_err(|_| INVALID)? else {
-                    return if event.is_empty() {
+                    return if event.is_empty() && (!self.responses || self.finished) {
                         Ok(None)
                     } else {
                         Err(INVALID)
@@ -290,32 +357,84 @@ impl Events {
                         event.push(b'\n');
                         self.chunk = self.chunk.slice(1..);
                     }
-                    return Ok(Some((rewrite_event(event, self.id.as_deref())?, self)));
+                    return Ok(Some((self.rewrite_event(event)?, self)));
                 }
                 empty_line = newline;
             }
             self.chunk = Bytes::new();
         }
     }
+
+    fn rewrite_event(&mut self, event: Vec<u8>) -> Result<Bytes, &'static str> {
+        // Align the JSON with the original event offsets, including across multiple data lines.
+        // Only the model token is replaced; comments, SSE fields and line endings survive.
+        let mut data = Vec::new();
+        let mut name = None;
+        let text = std::str::from_utf8(&event).map_err(|_| INVALID)?;
+        for line in text.trim_start_matches('\u{feff}').split(['\r', '\n']) {
+            if let Some(value) = line.strip_prefix("data:") {
+                let start = text.substr_range(value).ok_or(INVALID)?.start;
+                data.resize(start, b'\n');
+                data.extend_from_slice(value.as_bytes());
+            } else if self.responses && !line.is_empty() {
+                // A bare error line must not pass through as a keepalive.
+                match line.split_once(':') {
+                    Some(("" | "id" | "retry", _)) => {}
+                    Some(("event", value)) if name.is_none() => name = Some(value.trim()),
+                    _ => return Err(INVALID),
+                }
+            }
+        }
+        if name.is_none()
+            && (data.trim_ascii().is_empty()
+                || (data.trim_ascii() == b"[DONE]" && (!self.responses || self.finished)))
+        {
+            return Ok(event.into());
+        }
+        let range = if self.responses {
+            let frame = crate::parse_object::<ResponseEvent>(&data).ok_or(INVALID)?;
+            let kind = frame.r#type.as_str();
+            if self.finished
+                || frame.error.is_some()
+                || !kind.starts_with("response.")
+                || matches!(kind, "response.failed" | "response.error")
+                || name.is_some_and(|n| n != kind)
+            {
+                return Err(INVALID);
+            }
+            self.finished = matches!(kind, "response.completed" | "response.incomplete");
+            if self.finished
+                || matches!(kind, "response.created" | "response.in_progress")
+                || frame.response.is_some()
+            {
+                let raw = frame.response.ok_or(INVALID)?;
+                let model = response_model(raw.get().as_bytes(), Some(kind)).ok_or(INVALID)?;
+                Some(
+                    data.subslice_range(model.get().as_bytes())
+                        .ok_or(INVALID)?
+                        .into(),
+                )
+            } else {
+                None
+            }
+        } else {
+            model_range(&data)?
+        };
+        let result = match (range, self.id.as_deref()) {
+            (Some(range), Some(id)) => replace(&event, range, id),
+            _ => event.into(),
+        };
+        if self.responses && result.len() > LIMIT {
+            return Err(INVALID);
+        }
+        Ok(result)
+    }
 }
 
-fn rewrite_event(event: Vec<u8>, id: Option<&str>) -> Result<Bytes, &'static str> {
-    // Align the JSON with the original event offsets, including across multiple data lines.
-    // Only the model token is replaced; comments, SSE fields and line endings survive.
-    let mut data = Vec::new();
-    let text = std::str::from_utf8(&event).map_err(|_| INVALID)?;
-    for line in text.trim_start_matches('\u{feff}').split(['\r', '\n']) {
-        if let Some(value) = line.strip_prefix("data:") {
-            let start = text.substr_range(value).ok_or(INVALID)?.start;
-            data.resize(start, b'\n');
-            data.extend_from_slice(value.as_bytes());
-        }
-    }
-    if data.trim_ascii().is_empty() || data.trim_ascii() == b"[DONE]" {
-        return Ok(event.into());
-    }
-    match (model_range(&data)?, id) {
-        (Some(range), Some(id)) => Ok(replace(&event, range, id)),
-        _ => Ok(event.into()),
-    }
+#[derive(Deserialize)]
+struct ResponseEvent<'a> {
+    r#type: String,
+    error: Option<serde::de::IgnoredAny>,
+    #[serde(borrow, default, deserialize_with = "present_value")]
+    response: Option<&'a RawValue>,
 }

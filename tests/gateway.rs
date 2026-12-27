@@ -91,6 +91,51 @@ fn mock_embeddings(request: Value) -> axum::response::Response {
     ([("content-type", "application/json")], body).into_response()
 }
 
+const RESPONSE: &str = r#"  {"id":"resp_1","object":"response","created_at":17,"status":"completed","error":null,
+ "model" : "resolved", "output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{\"ranked\":[],\"missing_evidence\":null}","annotations":[]}]}],
+ "usage":{"input_tokens":7,"input_tokens_details":{"cached_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":12},"extension":{"model":"resolved"}}"#;
+const CREATED: &str = ": keepalive\r\n\r\nevent: response.created\r\ndata: {\"type\":\"response.created\",\r\ndata: \"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"resolved\",\"output\":[]}}\r\n\r\n";
+
+fn mock_responses(request: Value, gate: Arc<Notify>) -> axum::response::Response {
+    match request["previous_response_id"].as_str() {
+        Some("missing") => return (StatusCode::NOT_FOUND, "private-error").into_response(),
+        Some("corrupt") => return (StatusCode::CONFLICT, "private-error").into_response(),
+        _ => {}
+    }
+    if let Some(tail) = request["events"].as_str() {
+        let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(1);
+        let mut tail = tail.to_owned();
+        if let Some(size) = request["event_size"].as_u64() {
+            tail.insert_str(6, &" ".repeat(size as usize - tail.len()));
+        }
+        tokio::spawn(async move {
+            let (start, end) = CREATED.split_at(CREATED.find("model").unwrap() + 2);
+            tx.send(Ok(start.into())).await.unwrap();
+            tx.send(Ok(end.into())).await.unwrap();
+            gate.notified().await;
+            tx.send(Ok(tail)).await.unwrap();
+        });
+        return (
+            [("content-type", "text/event-stream")],
+            Body::from_stream(ReceiverStream::new(rx)),
+        )
+            .into_response();
+    }
+    let body = match request["input"].as_str() {
+        Some("redirect") => return Redirect::temporary("/v1/models").into_response(),
+        Some("late-error") => " \n {\"error\":{\"message\":\"private-error\"}}".into(),
+        Some("failed") => RESPONSE.replace("null,", "{\"message\":\"private-error\"},"),
+        Some("broken") => RESPONSE.replace("\"resolved\"", "null"),
+        Some("incomplete") => RESPONSE.replace("completed", "incomplete"),
+        Some("limit" | "over") => {
+            let size = 4 * 1024 * 1024 + usize::from(request["input"] == "over");
+            RESPONSE.to_owned() + &" ".repeat(size - RESPONSE.len())
+        }
+        _ => RESPONSE.to_owned(),
+    };
+    ([("content-type", "application/json")], body).into_response()
+}
+
 fn mock_completion(
     request: Value,
     key: &'static str,
@@ -251,20 +296,18 @@ impl Fixture {
             let complete = post(
                 move |headers: HeaderMap, uri: Uri, body: Bytes| async move {
                     let request: Value = serde_json::from_slice(&body).unwrap_or_default();
-                    let text = uri.path() == "/v1/completions";
-                    let embeddings = uri.path() == "/v1/embeddings";
                     completions
                         .send(Call {
                             server: number,
                             headers,
-                            uri,
+                            uri: uri.clone(),
                             body,
                         })
                         .unwrap();
-                    if embeddings {
-                        mock_embeddings(request)
-                    } else {
-                        mock_completion(request, key, gate, text)
+                    match uri.path() {
+                        "/v1/embeddings" => mock_embeddings(request),
+                        "/v1/responses" => mock_responses(request, gate),
+                        path => mock_completion(request, key, gate, path == "/v1/completions"),
                     }
                 },
             );
@@ -272,6 +315,7 @@ impl Fixture {
                 .route("/v1/models", list)
                 .route("/v1/chat/completions", complete.clone())
                 .route("/v1/completions", complete.clone())
+                .route("/v1/responses", complete.clone())
                 .route("/v1/embeddings", complete)
                 .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024));
             servers.push(Mock {
@@ -334,6 +378,12 @@ impl Fixture {
     fn embeddings(&self) -> reqwest::RequestBuilder {
         self.client
             .post(format!("{}/v1/embeddings", self.base))
+            .bearer_auth(KEY)
+    }
+
+    fn responses(&self) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}/v1/responses", self.base))
             .bearer_auth(KEY)
     }
 }
@@ -452,6 +502,17 @@ async fn docker_smoke() {
         response.text().await.unwrap(),
         VECTOR_REPLY.replace("resolved", "embed")
     );
+    let response = client
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(KEY)
+        .json(&json!({"model":"MacBookPro/small","input":"private-input","store":false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.text().await.unwrap(),
+        RESPONSE.replacen("resolved", "MacBookPro/small", 1)
+    );
     let logs = docker(&["logs", &container.0]);
     assert!(logs.starts_with(concat!("oMLX Gateway v", env!("CARGO_PKG_VERSION"))));
     assert_eq!(logs.matches("oMLX Gateway").count(), 1);
@@ -509,6 +570,215 @@ async fn catalog_and_sdk_completions() {
     assert_eq!(call.uri, "/v1/embeddings");
     assert_eq!(call.headers["authorization"], "Bearer second-secret");
     assert!(f.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn sdk_responses_preserve_strict_structured_output() {
+    let mut f = Fixture::with_prefixes([None, Some("Studio")]).await;
+    let config = OpenAIConfig::new()
+        .with_api_base(format!("{}/v1", f.base))
+        .with_api_key(KEY);
+    let sdk = async_openai::Client::with_config(config).with_http_client(f.client.clone());
+    let mut request = json!({
+        "model":"Studio/big", "instructions":"Rank the candidates.", "input":"No evidence.", "store":false,
+        "text":{"format":{"type":"json_schema","name":"ranking","strict":true,"schema":{
+            "type":"object", "additionalProperties":false, "required":["ranked","missing_evidence"],
+            "properties":{
+                "missing_evidence":{"type":["string","null"]},
+                "ranked":{"type":"array","maxItems":5,"items":{
+                    "type":"object","additionalProperties":false,
+                    "required":["id","role","explanation","review_justification"],
+                    "properties":{
+                        "id":{"type":"integer"},"role":{"type":"string","enum":["primary","alternative","coexisting"]},
+                        "explanation":{"type":"string"},"review_justification":{"type":["string","null"]}
+                    }
+                }}
+            }
+        }}}
+    });
+    let reply = sdk
+        .responses()
+        .create(serde_json::from_value(request.clone()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reply.model, "Studio/big");
+    assert_eq!(
+        reply.output_text().unwrap(),
+        r#"{"ranked":[],"missing_evidence":null}"#
+    );
+    assert_eq!(reply.usage.unwrap().total_tokens, 12);
+    let call = f.calls.try_recv().unwrap();
+    assert_eq!(call.uri, "/v1/responses");
+    assert_eq!(call.server, 2);
+    assert_eq!(call.headers["authorization"], "Bearer second-secret");
+    request["model"] = json!("big");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&call.body).unwrap(),
+        request
+    );
+}
+
+#[tokio::test]
+async fn responses_route_by_current_model_only() {
+    let mut f = Fixture::with_prefixes([Some("Mac"), None]).await;
+    let raw = r#" { "model":"Mac/org/alias", "instructions":"Mac/org/alias", "input":[{"type":"function_call_output","call_id":"call_1","output":"π"}], "store":true, "extension":{"model":"Mac/org/alias"} } "#;
+    let request = f.responses().body(raw);
+    let send = || request.try_clone().unwrap().send();
+    assert_eq!(send().await.unwrap().status(), 404);
+    f.servers[0].set_models(vec![model("org/alias", "llm")]);
+    let response = send().await.unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        response.text().await.unwrap(),
+        RESPONSE.replacen("resolved", "Mac/org/alias", 1)
+    );
+    let call = f.calls.try_recv().unwrap();
+    assert_eq!(call.headers["authorization"], "Bearer first-secret");
+    assert_eq!(call.body, raw.replacen("Mac/org/alias", "org/alias", 1));
+    for (previous, status) in [("resp_1", 200), ("missing", 404), ("corrupt", 409)] {
+        let body =
+            json!({"model":"Mac/org/alias","input":"continue","previous_response_id":previous});
+        let response = f.responses().json(&body).send().await.unwrap();
+        assert_eq!(response.status(), status);
+        assert!(!response.text().await.unwrap().contains("private-error"));
+        let call = f.calls.try_recv().unwrap();
+        assert_eq!(call.server, 1);
+        assert_eq!(
+            call.body,
+            body.to_string().replace("Mac/org/alias", "org/alias")
+        );
+    }
+    f.servers[1].set_models(vec![model("Mac/org/alias", "embedding")]);
+    assert_eq!(send().await.unwrap().status(), 404);
+    f.servers[0].set_models(vec![]);
+    f.servers[1].set_models(vec![model("Mac/org/alias", "vlm")]);
+    assert_eq!(send().await.unwrap().text().await.unwrap(), RESPONSE);
+    let call = f.calls.try_recv().unwrap();
+    assert_eq!(call.server, 2);
+    assert_eq!(call.body, raw);
+    assert!(f.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn responses_validate_replies_even_without_prefixes() {
+    let f = Fixture::with_prefixes([None, Some("Studio")]).await;
+    for id in ["small", "Studio/big"] {
+        let send = |input: &str, stream: bool| {
+            f.responses()
+                .json(&json!({"model":id,"input":input,"stream":stream}))
+                .send()
+        };
+        for input in ["redirect", "late-error", "broken", "failed", "over"] {
+            let reply = send(input, false).await.unwrap();
+            assert_eq!(reply.status(), 502);
+            assert!(!reply.text().await.unwrap().contains("private"));
+        }
+        assert_eq!(send("json", true).await.unwrap().status(), 502);
+        let full = send("limit", false).await.unwrap();
+        assert_eq!(full.status(), if id == "small" { 200 } else { 502 });
+        let reply = send("incomplete", false).await.unwrap();
+        let model = if id == "small" { "resolved" } else { id };
+        assert_eq!(
+            reply.text().await.unwrap(),
+            RESPONSE
+                .replace("completed", "incomplete")
+                .replacen("resolved", model, 1)
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_stream_lifecycle_and_tool_arguments_incrementally() {
+    let f = Fixture::with_prefixes([None, Some("Studio")]).await;
+    let delta = r#"data: {"type":"response.function_call_arguments.delta","delta":"{\"model\":\"resolved\"}","model":"resolved"}
+
+"#;
+    for (id, returned, status) in [
+        ("small", "resolved", "completed"),
+        ("Studio/big", "Studio/big", "incomplete"),
+    ] {
+        let object = RESPONSE.replace('\n', "").replace("completed", status);
+        let end = format!(
+            "event: response.{status}\ndata: {{\"type\":\"response.{status}\",\"response\":{object}}}\n\n"
+        );
+        let mut reply = f
+            .responses()
+            .json(&json!({"model":id,"stream":true,"events":format!("{delta}{end}")}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        assert_eq!(reply.headers()["content-type"], "text/event-stream");
+        let first = CREATED.replace("resolved", returned);
+        let mut bytes = Vec::new();
+        while bytes.len() < first.len() {
+            bytes.extend_from_slice(&reply.chunk().await.unwrap().unwrap());
+        }
+        assert_eq!(bytes, first.as_bytes());
+        f.finish.notify_one();
+        assert_eq!(
+            reply.text().await.unwrap(),
+            format!("{delta}{}", end.replacen("resolved", returned, 1))
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_abort_failed_or_truncated_streams() {
+    let f = Fixture::with_prefixes([None, Some("Studio")]).await;
+    let tail = format!(
+        "data: {{\"type\":\"response.completed\",\"response\":{}}}\n\n",
+        RESPONSE.replace('\n', "")
+    );
+    for id in ["small", "Studio/big"] {
+        for invalid in [
+            &format!("private-error\n\n{tail}"),
+            "data: {\"type\":\"error\",\"message\":\"private-error\"}\n\n",
+            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":\"private-error\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"object\":\"response\",\"model\":\"x\",\"status\":\"completed\",\"output\":[],\"error\":\"private-error\"}}\n\n",
+            "data: private-error\n\n",
+            "data: private-error",
+            "",
+            DONE,
+        ] {
+            let mut reply = f
+                .responses()
+                .json(&json!({"model":id,"stream":true,"events":invalid}))
+                .send()
+                .await
+                .unwrap();
+            assert!(reply.chunk().await.unwrap().is_some());
+            f.finish.notify_one();
+            loop {
+                match reply.chunk().await {
+                    Ok(Some(bytes)) => {
+                        assert!(!String::from_utf8_lossy(&bytes).contains("private"))
+                    }
+                    Ok(None) => panic!("accepted failed or truncated stream"),
+                    Err(e) => {
+                        assert!(!e.is_timeout());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let limit = 4 * 1024 * 1024;
+    for (id, size, valid) in [
+        ("small", limit, true),
+        ("small", limit + 1, false),
+        ("Studio/big", limit, false),
+    ] {
+        let mut reply = f
+            .responses()
+            .json(&json!({"model":id,"stream":true,"events":tail,"event_size":size}))
+            .send()
+            .await
+            .unwrap();
+        assert!(reply.chunk().await.unwrap().is_some());
+        f.finish.notify_one();
+        assert_eq!(reply.bytes().await.is_ok(), valid);
+    }
 }
 
 #[tokio::test]
@@ -1023,6 +1293,18 @@ async fn raw_routing_and_errors() {
         .unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(f.calls.try_recv().unwrap().server, 2);
+    let raw = r#" { "model":"small", "input":"private-input" } "#;
+    let response = f
+        .responses()
+        .query(&[("private-query", 1)])
+        .body(raw)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.text().await.unwrap(), RESPONSE);
+    let call = f.calls.try_recv().unwrap();
+    assert_eq!(call.uri, "/v1/responses");
+    assert_eq!(call.body, raw);
     assert!(f.calls.try_recv().is_err());
 }
 
@@ -1051,7 +1333,7 @@ fn stdout_contains_only_request_summaries() {
         .lines()
         .filter(|line| line.contains("headers_ms="))
         .collect();
-    assert_eq!(lines.len(), 7);
+    assert_eq!(lines.len(), 8);
     assert!(lines[0].contains("POST /v1/chat/completions status=200 headers_ms="));
     assert!(lines[0].ends_with(r#"model="alias\nquoted\"" backend=omlx1"#));
     assert!(lines[1].ends_with("model=\"big\" backend=omlx2"));
@@ -1061,6 +1343,8 @@ fn stdout_contains_only_request_summaries() {
     assert!(lines[5].ends_with("model=\"small\" backend=omlx1"));
     assert!(lines[6].starts_with("POST /v1/embeddings status=200 headers_ms="));
     assert_eq!(lines[6].split_whitespace().count(), 4);
+    assert!(lines[7].starts_with("POST /v1/responses status=200 headers_ms="));
+    assert_eq!(lines[7].split_whitespace().count(), 4);
 }
 
 #[tokio::test]
@@ -1110,6 +1394,9 @@ async fn rejects_before_forwarding() {
     for request in [
         f.client.get(format!("{}/v1/models", f.base)),
         f.client
+            .post(format!("{}/v1/responses", f.base))
+            .body(r#"{"model":"small","input":"Hi"}"#),
+        f.client
             .post(format!("{}/v1/embeddings", f.base))
             .body(r#"{"model":"embed","input":"Hi"}"#),
         f.client
@@ -1137,6 +1424,7 @@ async fn rejects_before_forwarding() {
     for request in [
         f.client.head(&models),
         f.client.post(&models),
+        f.client.get(format!("{}/v1/responses", f.base)),
         f.client.get(format!("{}/v1/embeddings", f.base)),
         f.client.get(format!("{}/v1/completions", f.base)),
         f.client.get(format!("{}/v1/chat/completions", f.base)),
@@ -1152,16 +1440,47 @@ async fn rejects_before_forwarding() {
         r#"{"model":"small"}{}"#,
     ] {
         assert_eq!(f.chat().body(body).send().await.unwrap().status(), 400);
+        assert_eq!(f.responses().body(body).send().await.unwrap().status(), 400);
+    }
+    for fields in [
+        r#""stream":null"#,
+        r#""stream":"true""#,
+        r#""stream":true,"stream":false"#,
+    ] {
+        let body = format!(r#"{{"model":"small",{fields}}}"#);
+        assert_eq!(f.responses().body(body).send().await.unwrap().status(), 400);
+    }
+    let lookup = format!("{}/v1/responses/resp_1", f.base);
+    for request in [f.client.get(&lookup), f.client.delete(&lookup)] {
+        assert_eq!(request.bearer_auth(KEY).send().await.unwrap().status(), 404);
     }
     let body = format!(
         r#"{{"model":"small","extra":"{}"}}"#,
         "x".repeat(4 * 1024 * 1024)
+    );
+    assert_eq!(
+        f.responses()
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        413
     );
     assert_eq!(f.chat().body(body).send().await.unwrap().status(), 413);
     for mock in &mut f.servers {
         assert!(mock.discovery.try_recv().is_err());
     }
     for model in ["shared", "mixed", "embed", "missing", "Small"] {
+        assert_eq!(
+            f.responses()
+                .json(&json!({"model":model}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
         assert_eq!(
             f.chat()
                 .json(&json!({"model":model}))

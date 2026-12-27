@@ -18,6 +18,6 @@ url = "2"
 zxcvbn = { version = "3.1.2", default-features = false }
 
 [dev-dependencies]
-async-openai = { version = "0.43", default-features = false, features = ["model", "chat-completion", "completions", "embedding"] }
+async-openai = { version = "0.43", default-features = false, features = ["model", "chat-completion", "completions", "embedding", "responses"] }
 rand = "0.9"
 tokio-stream = "0.1"

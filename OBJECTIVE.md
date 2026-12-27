@@ -9,6 +9,7 @@ Give developers who run their own oMLX servers one secure, OpenAI-compatible end
 - Clients see one catalog of chat-capable models across all configured oMLX servers. Preserve the IDs and aliases that oMLX advertises by default. Let operators prefix them by server so clients can choose between copies of the same model.
 - Route each public ID only to its corresponding server and original model. If a public ID is ambiguous, omit it from the catalog and reject requests for it. Never substitute another model.
 - OpenCode and Pi can use models on any server. Preserve ordinary and streamed chat responses and tool calls for models that support them.
+- Clients can use oMLX's native Responses API for structured output and streamed generation. Leave conversation storage to the selected server and preserve the client's storage preference.
 - Code indexers can request text embeddings by exact model ID using the same base URL and key. List embedding IDs separately at startup and keep them out of chat discovery. Leave vector storage and indexing to clients.
 - Operators can issue and revoke a separate API key for each client through local configuration. All valid keys grant the same access. Revoking one leaves the others working.
 
@@ -20,6 +21,7 @@ Treat every request as untrusted, even behind Caddy or a Cloudflare Tunnel. Auth
 | --- | --- | --- |
 | `GET /v1/models` | Gateway bearer key | List available chat models |
 | `POST /v1/chat/completions` | Gateway bearer key | Generate a reply to chat messages |
+| `POST /v1/responses` | Gateway bearer key | Create a JSON or streamed response using a chat model |
 | `POST /v1/completions` | Gateway bearer key | Continue one raw text prompt using the same model catalog as chat |
 | `POST /v1/embeddings` | Gateway bearer key | Embed one text or a batch of texts using an embedding model |
 | `GET /healthz` | Internal only | Check that the gateway is running |
@@ -36,6 +38,6 @@ The gateway currently supports local use with one client key for all `/v1` route
 
 ## Direction and non-goals
 
-Specialize in the OpenAI model discovery, chat, text completion and text embedding features that oMLX supports. Leave prompt formatting to clients, including fill-in-the-middle markers for inline code completion. Use real coding-agent workflows to judge compatibility. Expand the public API only when a concrete client need justifies it.
+Specialize in the OpenAI model discovery, chat, Responses, text completion and text embedding features that oMLX supports. Leave prompt formatting to clients, including fill-in-the-middle markers for inline code completion. Use real coding-agent workflows to judge compatibility. Expand the public API only when a concrete client need justifies it.
 
 The initial scope excludes other providers and protocols, full OpenAI API coverage, automatic model selection, model management, dashboards, administration APIs, per-key accounting, quotas, and permission tiers.

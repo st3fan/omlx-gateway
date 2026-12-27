@@ -24,6 +24,7 @@ use translate::Inference;
 
 const TEXT_COMPLETIONS: &str = "/v1/completions";
 const EMBEDDINGS: &str = "/v1/embeddings";
+const RESPONSES: &str = "/v1/responses";
 
 #[derive(Default, Clone)]
 pub struct Upstream {
@@ -99,6 +100,7 @@ pub async fn gateway(
         .route("/v1/chat/completions", post(infer))
         .route(TEXT_COMPLETIONS, post(infer))
         .route(EMBEDDINGS, post(infer))
+        .route(RESPONSES, post(infer))
         .method_not_allowed_fallback(method_denied)
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "Unknown route") })
@@ -163,6 +165,7 @@ async fn infer(
             EMBEDDINGS => {
                 "Expected model, 1 to 64 text inputs and optional encoding_format and dimensions"
             }
+            RESPONSES => "Expected one model ID and an optional boolean stream",
             _ => "Expected a JSON object with one model ID",
         };
         return error(StatusCode::BAD_REQUEST, message);
@@ -192,7 +195,7 @@ async fn infer(
         .await;
     let public_id = (embedding || route.original.is_some()).then_some(model.as_str());
     let mut response = relay(upstream, public_id, kind).await;
-    if !embedding {
+    if matches!(kind, Inference::Chat | Inference::Text) {
         response.extensions_mut().insert(Routed {
             model,
             backend: route.index + 1,
@@ -220,23 +223,28 @@ async fn relay(
         return error(StatusCode::BAD_GATEWAY, "Upstream failed");
     }
     let status = response.status();
-    let content_type = match media_type(response.headers()) {
-        Some("application/json") => "application/json",
-        Some("text/event-stream") if !matches!(kind, Inference::Embeddings { .. }) => {
-            "text/event-stream"
+    let content_type = match (kind, media_type(response.headers())) {
+        (Inference::Responses { stream: true }, Some("text/event-stream")) => "text/event-stream",
+        (Inference::Responses { stream: true }, _) => {
+            return error(StatusCode::BAD_GATEWAY, "Expected upstream stream");
         }
+        (_, Some("application/json")) => "application/json",
+        (Inference::Chat | Inference::Text, Some("text/event-stream")) => "text/event-stream",
         _ => return error(StatusCode::BAD_GATEWAY, "Unexpected upstream response"),
     };
-    // Text and embedding requests can fail after an HTTP 200 keepalive.
+    // Even unprefixed requests can fail after an HTTP 200 keepalive.
     let body = if matches!(kind, Inference::Chat) && public_id.is_none() {
         Body::from_stream(response.bytes_stream())
     } else if content_type == "text/event-stream" {
-        translate::stream(response, public_id)
+        translate::stream(response, public_id, kind)
     } else {
         match translate::json_response(response, public_id, kind).await {
             Some(body) => body,
             None if matches!(kind, Inference::Embeddings { .. }) => {
                 return error(StatusCode::BAD_GATEWAY, "Invalid upstream embeddings");
+            }
+            None if matches!(kind, Inference::Responses { .. }) => {
+                return error(StatusCode::BAD_GATEWAY, "Invalid upstream response");
             }
             None => return error(StatusCode::BAD_GATEWAY, "Invalid upstream completion"),
         }
