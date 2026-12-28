@@ -247,10 +247,17 @@ async fn infer(
     let backend = &gateway.backends[route.index];
     let mut url = backend.origin.clone();
     url.set_path(path.as_str());
-    let body = match &route.original {
+    let mut body = match &route.original {
         Some(original) => translate::replace(&body, range, original),
         None => body,
     };
+    if let Some(tracker) = &mut tracker
+        && matches!(kind, Inference::Chat | Inference::Text)
+        && let Some(updated) = translate::request_usage(&body)
+    {
+        body = updated;
+        tracker.private_usage = true;
+    }
     let upstream = backend
         .client
         .post(url)
@@ -303,14 +310,15 @@ async fn relay(
         _ => return error(StatusCode::BAD_GATEWAY, "Unexpected upstream response"),
     };
     let stream = content_type == "text/event-stream";
+    let plain_chat = matches!(kind, Inference::Chat) && public_id.is_none();
     // Even unprefixed requests can fail after an HTTP 200 keepalive.
-    let body = if matches!(kind, Inference::Chat) && public_id.is_none() {
+    let body = if stream && (!plain_chat || tracker.is_some()) {
+        translate::stream(response, public_id, kind, tracker.take())
+    } else if plain_chat {
         match tracker.take() {
-            Some(tracker) => tracker.passthrough(response, stream),
+            Some(tracker) => tracker.passthrough_json(response),
             None => Body::from_stream(response.bytes_stream()),
         }
-    } else if stream {
-        translate::stream(response, public_id, kind, tracker.take())
     } else {
         match translate::json_response(response, public_id, kind).await {
             Some(bytes) => {

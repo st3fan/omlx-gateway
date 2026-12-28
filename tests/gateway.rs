@@ -23,7 +23,11 @@ const FIRST: &str = "first-secret";
 const SECOND: &str = "second-secret";
 const TOOL_DELTA: &str = r#""choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"model\":\"resolved\"}"}}]}}]"#;
 const DONE: &str = "data: [DONE]\n\n";
-const TEXT_REPLY: &str = r#"  {"id":"cmpl-1","created":17,"object":"text_completion", "model":"resolved", "choices":[{"index":0,"text":"  resolved\nπ","finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":3,"total_tokens":7}}"#;
+const USAGE_EVENT: &str = concat!(
+    r#"data: {"model":"resolved","choices":[],"usage":{"prompt_tokens":17,"completion_tokens":5,"input_tokens":17,"output_tokens":5,"total_tokens":22,"prompt_tokens_details":{"cached_tokens":3}}}"#,
+    "\r\n\r\n"
+);
+const TEXT_REPLY: &str = r#"  {"id":"cmpl-1","created":17,"object":"text_completion", "model":"resolved", "choices":[{"index":0,"text":"  resolved\nπ","finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":3,"input_tokens":4,"output_tokens":3,"total_tokens":7}}"#;
 const TEXT_EVENT: &str =
     r#"data: {"model":"resolved","choices":[{"text":" resolved\nπ","finish_reason":null}]}"#;
 const TEXT_END: &str = r#"data: {"model":"resolved","choices":[{"text":"","finish_reason":"stop"}]}
@@ -177,12 +181,24 @@ fn mock_completion(
                 tx.send(Ok(event)).await.unwrap();
                 return;
             }
+            if request["test"] == "omlx" {
+                let end = "data: {\"choices\":[{\"finish_reason\":\"stop\"}],\"usage\":null}\n\n";
+                tx.send(Ok(end.into())).await.unwrap();
+                if request["stream_options"]["include_usage"] == true {
+                    let (start, rest) = USAGE_EVENT.split_at(USAGE_EVENT.find("tokens").unwrap());
+                    tx.send(Ok(start.into())).await.unwrap();
+                    tx.send(Ok(rest.into())).await.unwrap();
+                }
+                tx.send(Ok(DONE.into())).await.unwrap();
+                return;
+            }
             if request["test"] == "usage" {
                 let report =
                     "data: {\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2}}\r\n\r\n";
                 let delta =
                     "data: {\"choices\":[{\"delta\":{\"content\":\"private-output\"}}]}\n\n";
-                tx.send(Ok(format!("{delta}{report}{report}{DONE}")))
+                let empty = "data: {\"choices\":[],\"usage\":{}}\n\n";
+                tx.send(Ok(format!("{delta}{report}{report}{empty}{DONE}")))
                     .await
                     .unwrap();
                 return;
@@ -471,6 +487,88 @@ async fn public_dashboard_only_allows_anonymous_reads_of_aggregates() {
         .query_row("SELECT count(*) FROM calls", [], |row| row.get(0))
         .unwrap();
     assert_eq!(calls, 1);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn stream_usage_is_recorded_but_only_returned_when_requested() {
+    let directory = std::env::temp_dir().join(format!("omlx-{}", rand::random::<u64>()));
+    std::fs::create_dir(&directory).unwrap();
+    let config = UsageConfig::Public {
+        directory: directory.clone(),
+    };
+    let mut f = Fixture::configured([None, Some("Studio")], Some(config)).await;
+    for (text, model, options, visible) in [
+        (
+            false,
+            "small",
+            r#", "stream_options":{"include_usage":true}"#,
+            true,
+        ),
+        (
+            true,
+            "Studio/big",
+            r#", "stream_options":{"include_usage":true}"#,
+            true,
+        ),
+        (false, "small", "", false),
+        (
+            true,
+            "small",
+            r#", "stream_options":{"include_usage":false,"other":0.20}"#,
+            false,
+        ),
+        (false, "Studio/big", r#", "stream_options":{ }"#, false),
+        (true, "Studio/big", "", false),
+    ] {
+        let raw = format!(
+            r#" {{"model":"{model}","prompt":"private-input","test":"omlx","stream":true{options}}} "#
+        );
+        let request = if text { f.text() } else { f.chat() };
+        let mut reply = request.body(raw.clone()).send().await.unwrap();
+        let returned = if model == "small" { "resolved" } else { model };
+        let first = if text {
+            format!("{}\n\n", TEXT_EVENT.replacen("resolved", returned, 1))
+        } else {
+            format!(
+                ": keepalive\r\n\r\ndata: {{\"model\":\"{returned}\",\r\ndata: \"delta\":{{\"model\":\"resolved\"}}}}\r\n\r\n"
+            )
+        };
+        let mut bytes = Vec::new();
+        while bytes.len() < first.len() {
+            bytes.extend_from_slice(&reply.chunk().await.unwrap().unwrap());
+        }
+        assert_eq!(bytes, first.as_bytes());
+        f.finish.notify_one();
+        let report = if visible {
+            USAGE_EVENT.replace("resolved", returned)
+        } else {
+            String::new()
+        };
+        assert_eq!(
+            reply.text().await.unwrap(),
+            format!(
+                "data: {{\"choices\":[{{\"finish_reason\":\"stop\"}}],\"usage\":null}}\n\n{report}{DONE}"
+            )
+        );
+        let call = f.calls.try_recv().unwrap();
+        let sent = std::str::from_utf8(&call.body).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(sent).unwrap()["stream_options"]["include_usage"],
+            true,
+            "{sent}"
+        );
+        if visible || options.contains("false") {
+            assert_eq!(sent, raw.replace("Studio/", "").replace("false", "true"));
+        }
+    }
+    let history = dashboard_data(f.client.get(&f.base)).await;
+    for model in ["small", "Studio/big"] {
+        assert_eq!(
+            history["recent"]["1h"]["59"][model],
+            json!({"sessions":1,"requests":3,"tokens":66,"missing":0})
+        );
+    }
     std::fs::remove_dir_all(directory).unwrap();
 }
 
