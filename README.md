@@ -226,20 +226,20 @@ cargo run --release --locked
 
 ## Running in Docker
 
-The examples pin `:0.8.0` for Linux AMD64 and ARM64. Use `:develop` to try the latest build from `main`.
+Run the gateway on **Linux x86-64 (`linux/amd64`)**. The examples pin `:0.8.0`, the last version with a native ARM64 image. Newer releases and `:develop` support Linux x86-64 only. If you use ARM64, pin `:0.8.0` until you move the gateway to an x86-64 host.
 
 **Upgrading from v0.4.0:** Check your [gateway key](#managing-api-keys) and [upstream URLs](#configuration) before restarting. Weak gateway keys now prevent startup. For servers outside the allowed private networks, switch to HTTPS.
 
-On Docker Desktop, use `host.docker.internal` instead of `127.0.0.1` for oMLX on the host Mac:
+Your oMLX servers can stay on their Macs. In the [configuration](#configuration), use an address the container can reach over your private network for each server. Inside the container, `127.0.0.1` points to the gateway itself. For example:
 
 ```sh
-export OMLX1_ENDPOINT=http://host.docker.internal:8000
+export OMLX1_ENDPOINT=https://macbook.example.com
 ```
 
 Keep the published port on loopback and use a trusted Docker network.
 
 ```sh
-docker run --rm --read-only --cap-drop=ALL -p 127.0.0.1:8080:8080 \
+docker run --platform linux/amd64 --rm --read-only --cap-drop=ALL -p 127.0.0.1:8080:8080 \
   -e GATEWAY_API_KEY \
   -e OMLX1_ENDPOINT -e OMLX1_API_KEY -e OMLX1_PREFIX -e OMLX1_ALLOW_HTTP \
   -e OMLX2_ENDPOINT -e OMLX2_API_KEY -e OMLX2_PREFIX -e OMLX2_ALLOW_HTTP \
@@ -254,6 +254,7 @@ Use the same exports as [Docker](#running-in-docker). Save this as `compose.yaml
 services:
   gateway:
     image: ghcr.io/st3fan/omlx-gateway:0.8.0
+    platform: linux/amd64
     read_only: true
     cap_drop: [ALL]
     ports:

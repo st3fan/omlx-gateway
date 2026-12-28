@@ -48,9 +48,9 @@ Query UTC daily and rolling minute/hour aggregates for the homepage. Send only a
 
 ## Packaging and distribution
 
-Build a single native executable for each target. Distribute the gateway as a multi-platform Docker image at `ghcr.io/st3fan/omlx-gateway` in GitHub Container Registry (GHCR). Support both `linux/amd64` and `linux/arm64` so Docker can select the native build on Intel, AMD, and Apple Silicon hosts.
+Run CI and build Docker images only on native Linux x86-64 (`linux/amd64`). Distribute the gateway at `ghcr.io/st3fan/omlx-gateway` in GitHub Container Registry (GHCR).
 
-Build the locked release binary on each native runner and copy it into a non-root distroless runtime with CA certificates. Combine the two tested images into one OCI index. Only the publishing job can write packages.
+Build the locked release binary and copy it into a non-root distroless runtime with CA certificates. Verify the image platform and smoke-test the packaged gateway. Publish that same image without rebuilding it. Only the publishing job can write packages.
 
 Publish `develop` for tested changes on `main`. Markdown-only pushes neither republish `develop` nor block a build already in progress. Publishing a stable GitHub Release triggers a build for both `X.Y.Z` and `latest`. A leading `v` is optional on the release tag.
 
@@ -58,7 +58,7 @@ Publish `develop` for tested changes on `main`. Markdown-only pushes neither rep
 
 The executable defaults to `127.0.0.1:8080`. The image sets `GATEWAY_BIND_ADDR=0.0.0.0:8080` so Docker can forward traffic into the container. Publish only to host loopback and keep other containers on the network trusted.
 
-Run the gateway with Docker Compose. The default deployment runs the gateway container on the same Mac as oMLX. Make the upstream oMLX URL configurable at runtime so the gateway can also run on a separate machine without rebuilding the image.
+Run the gateway with Docker Compose on a Linux x86-64 host. Configure the upstream URLs at runtime so the container can reach the Macs running oMLX over a private network.
 
 ## Testing strategy
 
@@ -85,7 +85,7 @@ Use the mock servers to exercise cases that are hard to reproduce safely on live
 
 ### Container smoke test
 
-CI also runs the packaged gateway against the same two synthetic servers on the Linux Docker bridge. It checks that unauthenticated discovery fails, the gateway sends each upstream its own key, the authenticated catalog combines both servers' chat models, a prefixed model accepts Responses requests and an unlisted embedding model accepts text. To reproduce on Linux with a local Docker daemon:
+CI also runs the packaged gateway against the same two synthetic servers on the Linux Docker bridge. It checks that unauthenticated discovery fails, the gateway sends each upstream its own key, the authenticated catalog combines both servers' chat models, a prefixed model accepts Responses requests and an unlisted embedding model accepts text. To reproduce on Linux x86-64 with a local Docker daemon:
 
 ```sh
 docker build -t omlx-gateway:ci .

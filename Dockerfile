@@ -1,4 +1,8 @@
-FROM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS build
+FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS build
+ARG BUILDPLATFORM
+ARG TARGETPLATFORM
+RUN [ "$BUILDPLATFORM" = linux/amd64 ] && [ "$TARGETPLATFORM" = linux/amd64 ] || \
+    { echo 'The gateway requires a native linux/amd64 builder and target.' >&2; exit 1; }
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
