@@ -99,10 +99,12 @@ pub async fn homepage(State(dashboard): State<Arc<Dashboard>>, headers: HeaderMa
 #[derive(Default, Deserialize)]
 struct Report {
     total_tokens: Option<i64>,
-    #[serde(alias = "prompt_tokens")]
     input_tokens: Option<i64>,
-    #[serde(alias = "completion_tokens")]
     output_tokens: Option<i64>,
+    // oMLX can send both naming conventions together. Serde aliases would
+    // reject the whole report as a duplicate field, including the total.
+    prompt_tokens: Option<i64>,
+    completion_tokens: Option<i64>,
 }
 
 #[derive(Default)]
@@ -129,6 +131,7 @@ impl Pending {
         Self(Arc::new(Mutex::new(Some(Tracker {
             dashboard: Some(dashboard),
             start: Instant::now(),
+            private_usage: false,
             call: Call {
                 endpoint: path.as_str().to_owned(),
                 ..Call::default()
@@ -145,6 +148,13 @@ pub struct Tracker {
     dashboard: Option<Arc<Dashboard>>,
     start: Instant,
     call: Call,
+    pub private_usage: bool,
+}
+
+pub enum Observation {
+    Forward,
+    PrivateUsage,
+    Invalid,
 }
 
 impl Tracker {
@@ -158,26 +168,37 @@ impl Tracker {
     }
 
     // Usage is cumulative, not a delta. Never add repeated stream reports together.
-    pub fn observe(&mut self, bytes: &[u8]) -> bool {
+    pub fn observe(&mut self, bytes: &[u8]) -> Observation {
         #[derive(Deserialize)]
         struct Reply<'a> {
             error: Option<serde::de::IgnoredAny>,
             #[serde(borrow)]
             usage: Option<&'a RawValue>,
+            #[serde(borrow)]
+            choices: Option<&'a RawValue>,
         }
         let Some(reply) = crate::parse_object::<Reply>(bytes) else {
-            return false;
+            return Observation::Invalid;
         };
         if let Some(raw) = reply.usage
             && let Some(mut report) = crate::parse_object::<Report>(raw.get().as_bytes())
         {
-            report.input_tokens = report.input_tokens.filter(|n| *n >= 0);
-            report.output_tokens = report.output_tokens.filter(|n| *n >= 0);
+            report.input_tokens = report
+                .input_tokens
+                .or(report.prompt_tokens)
+                .filter(|n| *n >= 0);
+            report.output_tokens = report
+                .output_tokens
+                .or(report.completion_tokens)
+                .filter(|n| *n >= 0);
             report.total_tokens = report
                 .total_tokens
                 .filter(|n| *n >= 0)
                 .or_else(|| report.input_tokens?.checked_add(report.output_tokens?));
-            self.call.tokens = report;
+            // A subsequent empty or partial frame must not erase a known total.
+            if report.total_tokens.is_some() || self.call.tokens.total_tokens.is_none() {
+                self.call.tokens = report;
+            }
         }
         if self.waiting_for_output()
             && self.call.endpoint != crate::RESPONSES
@@ -204,7 +225,18 @@ impl Tracker {
         {
             self.first_output();
         }
-        reply.error.is_none()
+        if reply.error.is_some() {
+            Observation::Invalid
+        } else if self.private_usage
+            && reply.usage.is_some_and(|raw| raw.get().starts_with('{'))
+            && reply
+                .choices
+                .is_some_and(|raw| serde_json::from_str::<[(); 0]>(raw.get()).is_ok())
+        {
+            Observation::PrivateUsage
+        } else {
+            Observation::Forward
+        }
     }
 
     pub fn waiting_for_output(&self) -> bool {
@@ -245,28 +277,31 @@ impl Tracker {
         }))
     }
 
-    // Unprefixed chat bypasses translation. Inspect a bounded copy without delaying or
-    // changing a single upstream chunk, even when the upstream sends invalid data.
-    pub fn passthrough(mut self, response: reqwest::Response, stream: bool) -> Body {
-        self.body(response.status(), stream);
-        let state = (response, self, ChatCapture::default());
+    // Inspect a bounded copy of unprefixed JSON without delaying any upstream chunk.
+    pub fn passthrough_json(mut self, response: reqwest::Response) -> Body {
+        self.body(response.status(), false);
+        let state = (response, self, Some(Vec::new()));
         Body::from_stream(try_unfold(
             state,
             move |(mut response, mut tracker, mut capture)| async move {
                 if let Some(chunk) = response.chunk().await? {
-                    capture.push(&chunk, stream, &mut tracker);
+                    if let Some(buffer) = &mut capture {
+                        if buffer.len() + chunk.len() > crate::translate::LIMIT {
+                            capture = None;
+                        } else {
+                            buffer.extend_from_slice(&chunk);
+                        }
+                    }
                     return Ok::<_, reqwest::Error>(Some((chunk, (response, tracker, capture))));
                 }
-                if let Some(outcome) = capture.failure {
-                    tracker.complete(outcome).await;
-                } else if !stream {
-                    let success = tracker.observe(&capture.buffer);
-                    tracker
-                        .complete(if success { "success" } else { "error" })
-                        .await;
-                } else if capture.done && capture.buffer.is_empty() {
-                    tracker.complete("success").await;
-                }
+                let outcome = match capture {
+                    None => "unverified",
+                    Some(bytes) if matches!(tracker.observe(&bytes), Observation::Invalid) => {
+                        "error"
+                    }
+                    Some(_) => "success",
+                };
+                tracker.complete(outcome).await;
                 Ok(None)
             },
         ))
@@ -278,66 +313,5 @@ impl Drop for Tracker {
         // Client cancellation, upstream read failures and truncated streams bypass
         // normal EOF. A completed tracker has already surrendered its dashboard.
         self.submit("interrupted");
-    }
-}
-
-#[derive(Default)]
-struct ChatCapture {
-    buffer: Vec<u8>,
-    failure: Option<&'static str>,
-    done: bool,
-    cr: bool,
-}
-
-impl ChatCapture {
-    fn push(&mut self, chunk: &[u8], stream: bool, tracker: &mut Tracker) {
-        if self.failure.is_some() {
-            return;
-        }
-        if !stream {
-            if self.buffer.len() + chunk.len() > crate::translate::LIMIT {
-                self.failure = Some("unverified");
-            } else {
-                self.buffer.extend_from_slice(chunk);
-            }
-            return;
-        }
-        for &byte in chunk {
-            let crlf = self.cr && byte == b'\n';
-            self.cr = byte == b'\r';
-            if crlf {
-                continue;
-            }
-            let newline = self.cr || byte == b'\n';
-            if newline && (self.buffer.is_empty() || self.buffer.ends_with(b"\n")) {
-                let mut data = Vec::new();
-                let event = self
-                    .buffer
-                    .strip_prefix(b"\xef\xbb\xbf")
-                    .unwrap_or(&self.buffer);
-                for line in event.split(|&b| b == b'\n') {
-                    if let Some(value) = line.strip_prefix(b"data:") {
-                        data.extend_from_slice(value);
-                        data.push(b'\n');
-                    }
-                }
-                match data.trim_ascii() {
-                    b"" => (),
-                    b"[DONE]" => self.done = true,
-                    json => {
-                        if !tracker.observe(json) {
-                            self.failure = Some("error");
-                            return;
-                        }
-                    }
-                }
-                self.buffer.clear();
-            } else if self.buffer.len() < crate::translate::LIMIT {
-                self.buffer.push(if newline { b'\n' } else { byte });
-            } else {
-                self.failure = Some("unverified");
-                return;
-            }
-        }
     }
 }

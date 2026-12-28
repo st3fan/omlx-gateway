@@ -203,8 +203,23 @@ Select a metric, model or period. **Last hour** shows one bar per minute. **Last
 
 - A session starts on the first successful inference after startup or after 30 minutes without a success for that ID. Clients share this estimate. Midnight does not split a session.
 - Each successful inference counts once at completion. This includes an embedding batch and a valid `incomplete` Responses result. Streams must finish cleanly with `[DONE]` for chat or text, or a terminal Responses event. Discovery, errors and interrupted streams have history rows but do not count toward model totals.
-- Unprefixed chat passes through unchanged. If a JSON reply or one stream event exceeds the 4 MiB inspection limit, the gateway records the call as `unverified` and excludes it from the charts.
-- Tokens come from the upstream usage report. The gateway never changes the request to get counts. Some streams omit usage. `*` marks a partial total and `—` means unknown.
+- If an unprefixed chat reply or one of its stream events exceeds the 4 MiB inspection limit, the gateway passes it through, records the call as `unverified` and excludes it from the charts.
+- Tokens come from oMLX. `*` means only some requests reported a total. `—` means none did. A reported zero counts as zero. The gateway cannot reconstruct missing historical counts.
+
+### Streaming token counts
+
+With history enabled, the gateway automatically requests usage from oMLX for streamed chat and text completions. No extra setting is needed. If your client sends `"stream_options": {"include_usage": true}`, it receives the final usage event before `[DONE]`. If it omits the option or sets it to `false`, the gateway records the counts and removes that extra event from the client stream. With history disabled, the gateway leaves the option alone.
+
+The pinned `0.8.0` image does not request usage automatically. It can also miss reports that include both `prompt_tokens`/`completion_tokens` and `input_tokens`/`output_tokens`. This version accepts both pairs and counts them once.
+
+A server can still omit usage. To check all-time coverage locally, open `usage.db` read-only with SQLite and run the following query (`streaming` is `1` for streams and `0` for JSON replies):
+
+```sql
+SELECT endpoint, streaming, count(*) AS requests, count(*) - count(total_tokens) AS missing
+FROM calls
+WHERE outcome = 'success' AND model IS NOT NULL
+GROUP BY endpoint, streaming;
+```
 
 ### What the gateway stores
 

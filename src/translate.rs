@@ -7,6 +7,8 @@ use reqwest::Response;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::usage::Observation;
+
 pub const LIMIT: usize = 4 * 1024 * 1024;
 const MAX_INPUTS: usize = 64;
 const INVALID: &str = "invalid upstream event";
@@ -147,6 +149,61 @@ pub fn request_model(bytes: &[u8], path: &str) -> Option<(String, Range<usize>, 
     let id = serde_json::from_str(raw.get()).ok()?;
     let range = bytes.subslice_range(raw.get().as_bytes())?;
     Some((id, range.into(), kind))
+}
+
+// Only change the option's JSON token. In particular, don't reserialize prompts,
+// tool arguments, or provider extensions. Ambiguous options stay upstream's concern.
+pub fn request_usage(bytes: &[u8]) -> Option<Bytes> {
+    #[derive(Deserialize)]
+    struct Request<'a> {
+        stream: bool,
+        #[serde(borrow, default, deserialize_with = "present_value")]
+        stream_options: Option<&'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    struct Options<'a> {
+        #[serde(borrow, default, deserialize_with = "present_value")]
+        include_usage: Option<&'a RawValue>,
+    }
+
+    let request = crate::parse_object::<Request>(bytes)?;
+    if !request.stream {
+        return None;
+    }
+    let (range, replacement): (Range<usize>, &[u8]) = match request.stream_options {
+        None => {
+            let end = bytes.trim_ascii_end().len() - 1;
+            (end..end, br#","stream_options":{"include_usage":true}"#)
+        }
+        Some(raw) => {
+            let options = raw.get().as_bytes();
+            let span = bytes.subslice_range(options)?;
+            if options == b"null" {
+                (span.into(), br#"{"include_usage":true}"#)
+            } else if let Some(flag) = crate::parse_object::<Options>(options)?.include_usage {
+                if flag.get() != "false" {
+                    return None;
+                }
+                (bytes.subslice_range(flag.get().as_bytes())?.into(), b"true")
+            } else {
+                let end = span.end - 1;
+                let field: &[u8] = if options[1..options.len() - 1].trim_ascii().is_empty() {
+                    br#""include_usage":true"#
+                } else {
+                    br#","include_usage":true"#
+                };
+                (end..end, field)
+            }
+        }
+    };
+    if bytes.len() - range.len() + replacement.len() > LIMIT {
+        return None;
+    }
+    Some(
+        [&bytes[..range.start], replacement, &bytes[range.end..]]
+            .concat()
+            .into(),
+    )
 }
 
 fn model_range(bytes: &[u8]) -> Result<Option<Range<usize>>, &'static str> {
@@ -323,6 +380,9 @@ pub fn stream(
         id: id.map(str::to_owned),
         chunk: Bytes::new(),
         responses: matches!(kind, Inference::Responses { .. }),
+        plain_chat: matches!(kind, Inference::Chat) && id.is_none(),
+        failure: None,
+        overflow: None,
         finished: false,
     };
     Body::from_stream(try_unfold(events, Events::next))
@@ -334,23 +394,33 @@ struct Events {
     id: Option<String>,
     chunk: Bytes,
     responses: bool,
+    plain_chat: bool,
+    failure: Option<&'static str>,
+    overflow: Option<(bool, bool)>,
     finished: bool,
 }
 
 impl Events {
     async fn next(mut self) -> Result<Option<(Bytes, Self)>, &'static str> {
         let mut event = Vec::new();
-        let mut empty_line = true;
-        loop {
+        let (mut empty_line, mut cr) = self.overflow.unwrap_or((true, false));
+        'read: loop {
             if self.chunk.is_empty() {
                 let Some(chunk) = self.response.chunk().await.map_err(|_| INVALID)? else {
+                    if self.plain_chat && !event.is_empty() {
+                        self.failure.get_or_insert("interrupted");
+                        return Ok(Some((event.into(), self)));
+                    }
                     if !event.is_empty() || (self.responses && !self.finished) {
                         return Err(INVALID);
                     }
-                    if self.finished
-                        && let Some(tracker) = self.tracker
-                    {
-                        tracker.complete("success").await;
+                    if let Some(tracker) = self.tracker {
+                        let outcome = if self.finished {
+                            "success"
+                        } else {
+                            "interrupted"
+                        };
+                        tracker.complete(self.failure.unwrap_or(outcome)).await;
                     }
                     return Ok(None);
                 };
@@ -358,9 +428,21 @@ impl Events {
             }
             for (i, &byte) in self.chunk.iter().enumerate() {
                 if event.len() == LIMIT {
-                    return Err(INVALID);
+                    if !self.plain_chat {
+                        return Err(INVALID);
+                    }
+                    // Relay oversized plain chat unchanged. Resume filtering at the next event.
+                    self.failure.get_or_insert("unverified");
+                    self.overflow = Some((empty_line, cr));
+                    self.chunk = self.chunk.slice(i..);
+                    return Ok(Some((event.into(), self)));
                 }
-                let crlf = byte == b'\n' && event.last() == Some(&b'\r');
+                let crlf = byte == b'\n' && cr;
+                cr = byte == b'\r';
+                // A filtered event's last CRLF may straddle two HTTP chunks.
+                if crlf && event.is_empty() && self.overflow.is_none() {
+                    continue;
+                }
                 event.push(byte);
                 if crlf {
                     continue;
@@ -373,7 +455,16 @@ impl Events {
                         event.push(b'\n');
                         self.chunk = self.chunk.slice(1..);
                     }
-                    return Ok(Some((self.rewrite_event(event)?, self)));
+                    if self.overflow.take().is_some() {
+                        return Ok(Some((event.into(), self)));
+                    }
+                    cr = event.ends_with(b"\r");
+                    let output = self.rewrite_event(event)?;
+                    if !output.is_empty() {
+                        return Ok(Some((output, self)));
+                    }
+                    event = Vec::new();
+                    continue 'read;
                 }
                 empty_line = newline;
             }
@@ -386,7 +477,14 @@ impl Events {
         // Only the model token is replaced; comments, SSE fields and line endings survive.
         let mut data = Vec::new();
         let mut name = None;
-        let text = std::str::from_utf8(&event).map_err(|_| INVALID)?;
+        let text = match std::str::from_utf8(&event) {
+            Ok(text) => text,
+            Err(_) if self.plain_chat => {
+                self.failure.get_or_insert("error");
+                return Ok(event.into());
+            }
+            Err(_) => return Err(INVALID),
+        };
         for line in text.trim_start_matches('\u{feff}').split(['\r', '\n']) {
             if let Some(value) = line.strip_prefix("data:") {
                 let start = text.substr_range(value).ok_or(INVALID)?.start;
@@ -455,10 +553,22 @@ impl Events {
                 None
             }
         } else {
+            // Plain chat relays upstream errors; translated streams must reject them.
+            let range = if self.plain_chat {
+                None
+            } else {
+                model_range(&data)?
+            };
             if let Some(tracker) = &mut self.tracker {
-                tracker.observe(&data);
+                match tracker.observe(&data) {
+                    Observation::PrivateUsage => return Ok(Bytes::new()),
+                    Observation::Invalid if self.plain_chat => {
+                        self.failure.get_or_insert("error");
+                    }
+                    _ => {}
+                }
             }
-            model_range(&data)?
+            range
         };
         let result = match (range, self.id.as_deref()) {
             (Some(range), Some(id)) => replace(&event, range, id),
