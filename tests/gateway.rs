@@ -404,20 +404,28 @@ impl Fixture {
 }
 
 async fn dashboard(client: &Client, base: &str) -> Value {
-    let reply = client
-        .get(base)
-        .basic_auth("operator", Some(OPERATOR))
-        .send()
-        .await
-        .unwrap();
+    dashboard_data(client.get(base).basic_auth("operator", Some(OPERATOR))).await
+}
+
+async fn dashboard_data(request: reqwest::RequestBuilder) -> Value {
+    let reply = request.send().await.unwrap();
     assert_eq!(reply.status(), 200);
+    assert!(!reply.headers().contains_key("www-authenticate"));
     assert_eq!(reply.headers()["cache-control"], "no-store");
+    assert_eq!(reply.headers()["referrer-policy"], "no-referrer");
+    assert!(
+        reply.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("default-src 'none'")
+    );
     let html = reply.text().await.unwrap();
     for private in [
         KEY,
         FIRST,
         SECOND,
         OPERATOR,
+        "127.0.0.1",
         "private-input",
         "private-error",
         "private-output",
@@ -433,10 +441,44 @@ async fn dashboard(client: &Client, base: &str) -> Value {
 }
 
 #[tokio::test]
+async fn public_dashboard_only_allows_anonymous_reads_of_aggregates() {
+    let directory = std::env::temp_dir().join(format!("omlx-{}", rand::random::<u64>()));
+    std::fs::create_dir(&directory).unwrap();
+    let config = UsageConfig::Public {
+        directory: directory.clone(),
+    };
+    let mut f = Fixture::configured([None, None], Some(config)).await;
+    assert_api_auth(&f).await;
+    for request in [f.client.head(&f.base), f.client.post(&f.base)] {
+        assert_eq!(request.send().await.unwrap().status(), 405);
+    }
+    let db_url = format!("{}/usage.db", f.base);
+    assert_eq!(f.client.get(db_url).send().await.unwrap().status(), 404);
+    let reply = f
+        .text()
+        .json(&json!({"model":"small","prompt":"private-input"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.text().await.unwrap(), TEXT_REPLY);
+    let history = dashboard_data(f.client.get(&f.base)).await;
+    assert_eq!(history["recent"]["1h"]["59"]["small"]["tokens"], 7);
+    for mock in &mut f.servers {
+        mock.assert_discovery(); // Only the authenticated completion queried the catalog.
+    }
+    let db = rusqlite::Connection::open(directory.join("usage.db")).unwrap();
+    let calls: i64 = db
+        .query_row("SELECT count(*) FROM calls", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(calls, 1);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn private_usage_counts_only_complete_inference_and_recovers_failed_writes() {
     let directory = std::env::temp_dir().join(format!("omlx-{}", rand::random::<u64>()));
     std::fs::create_dir(&directory).unwrap();
-    let config = UsageConfig {
+    let config = UsageConfig::Private {
         directory: directory.clone(),
         password: OPERATOR.into(),
     };
@@ -733,7 +775,7 @@ async fn docker_smoke() {
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    let start = async || {
+    let start = async |access: &str| {
         let container = Container(docker(&[
             "run",
             "--pull=never",
@@ -745,7 +787,7 @@ async fn docker_smoke() {
             "-e",
             "GATEWAY_USAGE_DIR=/usage",
             "-e",
-            &format!("GATEWAY_DASHBOARD_PASSWORD={OPERATOR}"),
+            access,
             "-p",
             "127.0.0.1::8080",
             "-e",
@@ -778,7 +820,7 @@ async fn docker_smoke() {
         .expect("container did not start");
         (container, address, url)
     };
-    let (container, address, url) = start().await;
+    let (container, address, url) = start("GATEWAY_DASHBOARD_PUBLIC=true").await;
     for mock in &mut servers {
         mock.assert_discovery();
     }
@@ -850,10 +892,13 @@ async fn docker_smoke() {
     ] {
         assert!(!logs.contains(private));
     }
+    let public = dashboard_data(client.get(format!("http://{address}/"))).await;
     drop(container);
-    let (_replacement, address, _) = start().await;
+    let (_replacement, address, _) = start(&format!("GATEWAY_DASHBOARD_PASSWORD={OPERATOR}")).await;
     let base = format!("http://{address}");
+    assert_eq!(client.get(&base).send().await.unwrap().status(), 401);
     let history = dashboard(&client, &base).await;
+    assert_eq!(history["days"], public["days"]);
     let day = history["today"].as_str().unwrap();
     assert_eq!(history["days"][day]["MacBookPro/small"]["tokens"], 12);
     assert_eq!(history["days"][day]["embed"]["requests"], 1);
@@ -1764,10 +1809,7 @@ async fn streams_before_upstream_finishes() {
     }
 }
 
-#[tokio::test]
-async fn rejects_before_forwarding() {
-    let mut f = Fixture::new().await;
-    assert_eq!(f.client.get(&f.base).send().await.unwrap().status(), 404);
+async fn assert_api_auth(f: &Fixture) {
     for request in [
         f.client.get(format!("{}/v1/models", f.base)),
         f.client
@@ -1797,6 +1839,13 @@ async fn rejects_before_forwarding() {
             assert_eq!(response.headers()["cache-control"], "no-store");
         }
     }
+}
+
+#[tokio::test]
+async fn rejects_before_forwarding() {
+    let mut f = Fixture::new().await;
+    assert_eq!(f.client.get(&f.base).send().await.unwrap().status(), 404);
+    assert_api_auth(&f).await;
     let models = format!("{}/v1/models", f.base);
     for request in [
         f.client.head(&models),
@@ -2075,7 +2124,15 @@ fn binary_rejects_invalid_backend_configuration_before_discovery() {
         assert!(output.stdout.is_empty());
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(error.contains(expected), "{error}");
-        for private in [KEY, FIRST, SECOND, "third-secret", "http://", "private"] {
+        for private in [
+            KEY,
+            FIRST,
+            SECOND,
+            OPERATOR,
+            "third-secret",
+            "http://",
+            "private",
+        ] {
             assert!(!error.contains(private));
         }
     };
@@ -2094,14 +2151,28 @@ fn binary_rejects_invalid_backend_configuration_before_discovery() {
     cmd.env("OMLX1_ENDPOINT", endpoint)
         .env("GATEWAY_USAGE_DIR", "private-missing-directory");
     rejects(&mut cmd, "GATEWAY_DASHBOARD_PASSWORD");
-    for invalid in [KEY, "private", "passwordpasswordpasswordpassword"] {
+    for invalid in ["", KEY, "private", "passwordpasswordpasswordpassword"] {
         cmd.env("GATEWAY_DASHBOARD_PASSWORD", invalid);
         rejects(&mut cmd, "GATEWAY_DASHBOARD_PASSWORD");
     }
     cmd.env("GATEWAY_DASHBOARD_PASSWORD", OPERATOR);
     rejects(&mut cmd, "GATEWAY_USAGE_DIR");
+    for invalid in ["", "1", "TRUE", "private"] {
+        cmd.env("GATEWAY_DASHBOARD_PUBLIC", invalid);
+        rejects(&mut cmd, "GATEWAY_DASHBOARD_PUBLIC");
+    }
+    cmd.env("GATEWAY_DASHBOARD_PUBLIC", "true");
+    rejects(&mut cmd, "GATEWAY_DASHBOARD_PUBLIC");
+    cmd.env("GATEWAY_DASHBOARD_PASSWORD", "");
+    rejects(&mut cmd, "GATEWAY_DASHBOARD_PASSWORD");
+    cmd.env_remove("GATEWAY_DASHBOARD_PASSWORD");
+    rejects(&mut cmd, "GATEWAY_USAGE_DIR");
+    cmd.env("GATEWAY_DASHBOARD_PUBLIC", "false");
+    rejects(&mut cmd, "GATEWAY_DASHBOARD_PASSWORD");
     cmd.env_remove("GATEWAY_USAGE_DIR")
-        .env_remove("GATEWAY_DASHBOARD_PASSWORD");
+        .env("GATEWAY_DASHBOARD_PUBLIC", "true");
+    rejects(&mut cmd, "GATEWAY_USAGE_DIR");
+    cmd.env_remove("GATEWAY_DASHBOARD_PUBLIC");
     cmd.env("OMLX1_ENDPOINT", endpoint)
         .env("OMLX3_API_KEY", "third-secret")
         .env("OMLX3_ENDPOINT", endpoint);

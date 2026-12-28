@@ -1,4 +1,4 @@
-use omlx_gateway::Upstream;
+use omlx_gateway::{Upstream, UsageConfig};
 use std::{collections::BTreeMap, env, ffi::OsString, net::SocketAddr};
 use tokio::net::TcpListener;
 
@@ -57,20 +57,36 @@ async fn main() -> Result<(), String> {
             .and_then(|s| s.parse().ok())
             .ok_or("invalid GATEWAY_BIND_ADDR: expected IP:port")?,
     };
+    let public = match env::var("GATEWAY_DASHBOARD_PUBLIC") {
+        Err(env::VarError::NotPresent) => false,
+        value => value
+            .ok()
+            .and_then(|s| s.parse::<bool>().ok())
+            .ok_or("invalid GATEWAY_DASHBOARD_PUBLIC: expected true or false")?,
+    };
     let usage = match (
         env::var_os("GATEWAY_USAGE_DIR"),
         env::var_os("GATEWAY_DASHBOARD_PASSWORD"),
+        public,
     ) {
-        (None, None) => None,
-        (Some(dir), Some(password)) if !dir.is_empty() => Some(omlx_gateway::UsageConfig {
+        (None, None, false) => None,
+        (Some(dir), None, true) if !dir.is_empty() => Some(UsageConfig::Public {
+            directory: dir.into(),
+        }),
+        (Some(dir), Some(password), false) if !dir.is_empty() => Some(UsageConfig::Private {
             directory: dir.into(),
             password: password
                 .into_string()
                 .map_err(|_| "invalid GATEWAY_DASHBOARD_PASSWORD")?,
         }),
+        (_, Some(_), true) => {
+            return Err(
+                "unset GATEWAY_DASHBOARD_PASSWORD when GATEWAY_DASHBOARD_PUBLIC is true".into(),
+            );
+        }
         _ => {
             return Err(
-                "set both GATEWAY_USAGE_DIR and GATEWAY_DASHBOARD_PASSWORD or neither".into(),
+                "set GATEWAY_USAGE_DIR with either GATEWAY_DASHBOARD_PASSWORD or GATEWAY_DASHBOARD_PUBLIC=true".into(),
             );
         }
     };

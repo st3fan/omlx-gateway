@@ -57,8 +57,9 @@ export OMLX2_PREFIX=MacStudio
 | `OMLX<N>_ALLOW_HTTP` | No | `false` by default. Set `true` to allow plaintext HTTP to any address for this server only. |
 | `OMLX<N>_PREFIX` | No | Case-sensitive label: ASCII letters, digits, `-`, `_` or `.`. Omit to keep original IDs. |
 | `GATEWAY_BIND_ADDR` | No | `IP:port`. Defaults to `127.0.0.1:8080` locally and `0.0.0.0:8080` inside Docker. |
-| `GATEWAY_USAGE_DIR` | No | Existing private writable directory for [SQLite call history](#model-usage). Requires `GATEWAY_DASHBOARD_PASSWORD`. |
+| `GATEWAY_USAGE_DIR` | No | Existing private writable directory for [SQLite call history](#model-usage). Requires a dashboard password or explicit public access. |
 | `GATEWAY_DASHBOARD_PASSWORD` | No | Separate operator password. Same strength requirements as `GATEWAY_API_KEY`. Requires `GATEWAY_USAGE_DIR`. |
+| `GATEWAY_DASHBOARD_PUBLIC` | No | `false` by default. Set `true` to allow [anonymous dashboard access](#public-dashboard) with `GATEWAY_USAGE_DIR` and no dashboard password. |
 
 Number servers from `1` without gaps. For one server, omit the `OMLX2_` variables. For more, repeat the pattern and pass the additional variables to Docker or Compose.
 
@@ -143,7 +144,7 @@ Rotate keys every 90 days or sooner if the issuer requires it. **If you suspect 
 
 ## Model usage
 
-By default the gateway keeps no usage history and `/` returns `404`. To enable the private homepage, load `GATEWAY_DASHBOARD_PASSWORD` from your secret store. Generate a separate password with `openssl rand -hex 32`. Never reuse the gateway or upstream keys.
+By default the gateway keeps no usage history and `/` returns `404`. To enable the homepage, choose [password protection](#private-dashboard) or [public access](#public-dashboard). Both modes use the same history and require a writable directory.
 
 For a local build, set the directory before starting the gateway:
 
@@ -151,6 +152,10 @@ For a local build, set the directory before starting the gateway:
 export GATEWAY_USAGE_DIR="$HOME/.omlx-gateway-usage"
 mkdir -p -m 700 "$GATEWAY_USAGE_DIR"
 ```
+
+### Private dashboard
+
+Load `GATEWAY_DASHBOARD_PASSWORD` from your secret store. Generate a separate password with `openssl rand -hex 32`. Never reuse the gateway or upstream keys.
 
 For Docker, use gateway v0.7.0 or later. To enable the dashboard with the [Compose example](#running-from-docker-compose), save the following as `compose.override.yaml` next to `compose.yaml`, then run `docker compose up -d`:
 
@@ -170,6 +175,32 @@ For `docker run`, add `-e GATEWAY_DASHBOARD_PASSWORD -e GATEWAY_USAGE_DIR=/usage
 
 Open `http://127.0.0.1:8080/` and sign in as `operator` with the dashboard password. Keep the port on loopback. **HTTP Basic does not encrypt the password.** Do not put it in a URL or expose this page at a public proxy. Inference clients continue to use their bearer key.
 
+### Public dashboard
+
+**Anyone who can reach `GET /` can see the entire aggregate history**, including model IDs, prefixes, activity times and usage totals for current and past models. The flag does not change the listening address or open a port. Keep the host port on loopback. If you share the page through a proxy, forward only `GET /` and limit request rates. Every `/v1` route still requires a gateway bearer key.
+
+Set `GATEWAY_DASHBOARD_PUBLIC=true` and **remove** `GATEWAY_DASHBOARD_PASSWORD`. An empty password still counts as set. The gateway rejects conflicting settings, missing directories and flag values other than `true` or `false`.
+
+The pinned v0.7.0 image predates public access. To use this checkout with the [Compose example](#running-from-docker-compose), replace `compose.override.yaml` with the following and run `docker compose up -d --build` from the repository root:
+
+```yaml
+services:
+  gateway:
+    build: .
+    image: omlx-gateway:local
+    environment:
+      GATEWAY_USAGE_DIR: /usage
+      GATEWAY_DASHBOARD_PUBLIC: "true"
+    volumes:
+      - usage:/usage
+volumes:
+  usage:
+```
+
+To restore the login, replace `GATEWAY_DASHBOARD_PUBLIC` with the password setting from the private example and run `docker compose up -d`. Keep the same project and volume to retain history.
+
+### Reading the charts
+
 Select a metric, model or period. **Last hour** shows one bar per minute. **Last 24 hours** and **Last 7 days** show one bar per hour. These windows end when you load the page. Longer ranges use UTC calendar days. Select a bar or day to see each model’s share. Reload to refresh. Each exact public ID has its own history, even after removal from discovery.
 
 - A session starts on the first successful inference after startup or after 30 minutes without a success for that ID. Clients share this estimate. Midnight does not split a session.
@@ -179,7 +210,7 @@ Select a metric, model or period. **Last hour** shows one bar per minute. **Last
 
 ### What the gateway stores
 
-SQLite is bundled into the executable. Use a dedicated private directory for one gateway at a time. The `calls` table in `usage.db` keeps **one row per authenticated call to a known API route, indefinitely**. The database grows with traffic. Unset both options to stop collecting without deleting history. The gateway leaves daily JSON files from earlier development builds untouched and does not import them.
+SQLite is bundled into the executable. Use a dedicated private directory for one gateway at a time. The `calls` table in `usage.db` keeps **one row per authenticated call to a known API route, indefinitely**. The database grows with traffic. Unset `GATEWAY_USAGE_DIR`, `GATEWAY_DASHBOARD_PASSWORD` and `GATEWAY_DASHBOARD_PUBLIC` to stop collecting without deleting history. The gateway leaves daily JSON files from earlier development builds untouched and does not import them.
 
 Each row contains the UTC completion time (Unix milliseconds), matched endpoint, routed public model ID if known, HTTP status if available, outcome, whether the reply streamed, reported input, output and total tokens, elapsed milliseconds and a session-start flag. `first_token_ms` measures time from authentication to the first observed nonempty streamed text, reasoning or tool-argument delta. It is `NULL` when the gateway cannot observe it, including for non-streaming replies. An interrupted stream can have HTTP status `200`.
 
