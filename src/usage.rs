@@ -19,27 +19,44 @@ use serde_json::{Value, value::RawValue};
 use time::OffsetDateTime;
 use tokio::task::{JoinHandle, spawn_blocking};
 
-pub struct UsageConfig {
-    pub directory: PathBuf,
-    pub password: String,
+pub enum UsageConfig {
+    Private {
+        directory: PathBuf,
+        password: String,
+    },
+    Public {
+        directory: PathBuf,
+    },
 }
 
 pub struct Dashboard {
-    credential: String,
+    credential: Option<String>,
     history: Mutex<store::History>,
 }
 
 impl Dashboard {
     pub fn open(config: UsageConfig) -> Result<Self, ()> {
+        let (directory, credential) = match config {
+            UsageConfig::Private {
+                directory,
+                password,
+            } => (
+                directory,
+                Some(BASE64_STANDARD.encode(format!("operator:{password}"))),
+            ),
+            UsageConfig::Public { directory } => (directory, None),
+        };
         Ok(Self {
-            credential: BASE64_STANDARD.encode(format!("operator:{}", config.password)),
-            history: Mutex::new(store::History::open(&config.directory).map_err(|_| ())?),
+            credential,
+            history: Mutex::new(store::History::open(&directory).map_err(|_| ())?),
         })
     }
 }
 
 pub async fn homepage(State(dashboard): State<Arc<Dashboard>>, headers: HeaderMap) -> Response {
-    if !crate::authorized(&headers, "Basic", &dashboard.credential) {
+    if let Some(credential) = &dashboard.credential
+        && !crate::authorized(&headers, "Basic", credential)
+    {
         return (
             StatusCode::UNAUTHORIZED,
             [(WWW_AUTHENTICATE, "Basic realm=\"oMLX Gateway\"")],

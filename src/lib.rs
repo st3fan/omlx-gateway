@@ -104,9 +104,8 @@ pub async fn gateway_with_usage(
         return Err("set OMLX1_ENDPOINT and OMLX1_API_KEY".into());
     }
     let usage = if let Some(config) = usage {
-        if !strong(&config.password)
-            || config.password == key
-            || backends.iter().any(|b| b.key == config.password)
+        if let UsageConfig::Private { password, .. } = &config
+            && (!strong(password) || password == key || backends.iter().any(|b| &b.key == password))
         {
             return Err("set GATEWAY_DASHBOARD_PASSWORD to a strong password distinct from all API keys (generate with openssl rand -hex 32)".into());
         }
