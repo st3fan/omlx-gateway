@@ -8,7 +8,7 @@ Use stable Rust and Cargo. Serve HTTP requests with Axum on Tokio and use reqwes
 
 Use Serde and `serde_json` to parse the fields the gateway needs for discovery, routing, and validation. Both clients and oMLX already speak the same protocol. Rebuilding a complete request from SDK types can discard oMLX extensions such as `chat_template_kwargs` or add defaults the client never sent.
 
-Authenticate clients on every public route. Use the configured upstream's credentials for outbound requests. Never forward the client's bearer key or expose upstream addresses and credentials in errors or response headers.
+Require a gateway bearer key on every `/v1` route regardless of dashboard access. Use the configured upstream's credentials for outbound requests. Never forward the client's bearer key or expose upstream addresses and credentials in errors or response headers.
 
 - For `GET /v1/models`, preserve IDs and aliases by default. When a server has a prefix, publish `prefix/original-id`. Check for duplicate public IDs across all advertisements before filtering for chat capability. Preserve metadata such as `model_type` and `max_model_len`.
 - For `POST /v1/chat/completions`, `POST /v1/completions` and `POST /v1/responses`, require a JSON object with exactly one top-level `model` string. Look up the exact public ID in the merged catalog and reject unknown or ambiguous IDs. Never infer a destination by splitting the ID.
@@ -40,7 +40,7 @@ Write one stdout line per request, including rejections, when headers are ready.
 
 ### Optional local usage history
 
-Require both `GATEWAY_USAGE_DIR` and a separate strong `GATEWAY_DASHBOARD_PASSWORD`. Only then serve a read-only `GET /` with HTTP Basic authentication for `operator`. Embed the page and its data in a single uncached response. Never expose the dashboard publicly or accept an inference key for it.
+Leave history and the homepage off by default. Require `GATEWAY_USAGE_DIR` and exactly one access mode: a separate strong `GATEWAY_DASHBOARD_PASSWORD` for HTTP Basic authentication as `operator`, or `GATEWAY_DASHBOARD_PUBLIC=true` for anonymous access to `GET /` only. Accept only `true` or `false` for the public flag and default to `false`. Reject conflicting or incomplete settings at startup. Never infer public access from a missing or empty password. Embed the read-only page and its aggregate data in a single uncached response.
 
 Keep one SQLite row per authenticated API call on a dedicated single-writer volume until the operator removes the history. Follow the field allowlist in `OBJECTIVE.md`. Use the matched route and only a catalog-validated public ID. Include discovery and failures, distinguishing stream interruption from HTTP status. Never record the homepage, authentication failures or internal requests. Keep SQLite operations off async workers. Reject unusable storage at startup; warn on the homepage if later writes fail without failing inference. No external telemetry.
 
@@ -79,7 +79,7 @@ Use the mock servers to exercise cases that are hard to reproduce safely on live
 
 - Change models, aliases and metadata between requests without restarting. Check direct routing, new collisions, discovery failures and recovery. Remove a model during an open stream and verify that only new requests reject it.
 - Capture binary startup with synthetic hosts and keys. Check that the summary appears once on success and never on failure. Verify each hostname and masked suffix, including full masking for short keys. Keep real hostnames and key hints out of test reports and CI artifacts.
-- Check every public route with valid, missing, invalid and duplicate bearer headers. Keep client keys separate from upstream credentials. Verify that errors, request logs and HTTP responses reveal neither credentials nor upstream addresses, including the startup hints. When multiple keys are supported, verify that revoking one leaves another working.
+- Check every `/v1` route with valid, missing, invalid and duplicate bearer headers. Verify that public dashboard access does not authorize API calls. Keep client keys separate from upstream credentials. Verify that errors, request logs and HTTP responses reveal neither credentials nor upstream addresses, including the startup hints. When multiple keys are supported, verify that revoking one leaves another working.
 - Check internal `GET /healthz` and deny unlisted routes and methods. Test timeouts, unavailable servers, malformed upstream responses, and client disconnects without disrupting a real server.
 - Cover ordinary JSON replies, streamed responses, and tool calls with tool results. Have the mock send one event and hold the stream open. Require the client to receive that event within a timeout before letting the mock finish. This catches buffering that a final-response comparison would miss.
 
