@@ -208,9 +208,9 @@ Select a metric, model or period. **Last hour** shows one bar per minute. **Last
 
 ### Streaming token counts
 
-With history enabled, the gateway automatically requests usage from oMLX for streamed chat and text completions. No extra setting is needed. If your client sends `"stream_options": {"include_usage": true}`, it receives the final usage event before `[DONE]`. If it omits the option or sets it to `false`, the gateway records the counts and removes that extra event from the client stream. With history disabled, the gateway leaves the option alone.
+Starting with v0.9.0, the gateway automatically requests usage from oMLX for streamed chat and text completions when history is enabled. No extra setting is needed. If your client sends `"stream_options": {"include_usage": true}`, it receives the final usage event before `[DONE]`. If it omits the option or sets it to `false`, the gateway records the counts and removes that extra event from the client stream. With history disabled, the gateway leaves the option alone.
 
-The pinned `0.8.0` image does not request usage automatically. It can also miss reports that include both `prompt_tokens`/`completion_tokens` and `input_tokens`/`output_tokens`. This version accepts both pairs and counts them once.
+Earlier versions could miss reports that include both `prompt_tokens`/`completion_tokens` and `input_tokens`/`output_tokens`. The gateway now accepts both pairs and counts them once.
 
 A server can still omit usage. To check all-time coverage locally, open `usage.db` read-only with SQLite and run the following query (`streaming` is `1` for streams and `0` for JSON replies):
 
@@ -241,7 +241,7 @@ cargo run --release --locked
 
 ## Running in Docker
 
-Run the gateway on **Linux x86-64 (`linux/amd64`)**. The examples pin `:0.8.0`, the last version with a native ARM64 image. Newer releases and `:develop` support Linux x86-64 only. If you use ARM64, pin `:0.8.0` until you move the gateway to an x86-64 host.
+Starting with v0.9.0, gateway images support **Linux x86-64 (`linux/amd64`) only**. If you run the gateway on ARM64, pin `:0.8.0` instead of `:latest` or `:develop` until you move it to an x86-64 host. Version 0.8.0 is the last release with a native ARM64 image.
 
 **Upgrading from v0.4.0:** Check your [gateway key](#managing-api-keys) and [upstream URLs](#configuration) before restarting. Weak gateway keys now prevent startup. For servers outside the allowed private networks, switch to HTTPS.
 
@@ -258,7 +258,7 @@ docker run --platform linux/amd64 --rm --read-only --cap-drop=ALL -p 127.0.0.1:8
   -e GATEWAY_API_KEY \
   -e OMLX1_ENDPOINT -e OMLX1_API_KEY -e OMLX1_PREFIX -e OMLX1_ALLOW_HTTP \
   -e OMLX2_ENDPOINT -e OMLX2_API_KEY -e OMLX2_PREFIX -e OMLX2_ALLOW_HTTP \
-  ghcr.io/st3fan/omlx-gateway:0.8.0
+  ghcr.io/st3fan/omlx-gateway:0.9.0
 ```
 
 ## Running from Docker Compose
@@ -268,7 +268,7 @@ Use the same exports as [Docker](#running-in-docker). Save this as `compose.yaml
 ```yaml
 services:
   gateway:
-    image: ghcr.io/st3fan/omlx-gateway:0.8.0
+    image: ghcr.io/st3fan/omlx-gateway:0.9.0
     platform: linux/amd64
     read_only: true
     cap_drop: [ALL]
