@@ -181,13 +181,11 @@ Open `http://127.0.0.1:8080/` and sign in as `operator` with the dashboard passw
 
 Set `GATEWAY_DASHBOARD_PUBLIC=true` and **remove** `GATEWAY_DASHBOARD_PASSWORD`. An empty password still counts as set. The gateway rejects conflicting settings, missing directories and flag values other than `true` or `false`.
 
-The pinned v0.7.0 image predates public access. To use this checkout with the [Compose example](#running-from-docker-compose), replace `compose.override.yaml` with the following and run `docker compose up -d --build` from the repository root:
+For Docker, use gateway v0.8.0 or later. Save the following as `compose.override.yaml` next to the [Compose example](#running-from-docker-compose), replacing any private dashboard override, then run `docker compose up -d`:
 
 ```yaml
 services:
   gateway:
-    build: .
-    image: omlx-gateway:local
     environment:
       GATEWAY_USAGE_DIR: /usage
       GATEWAY_DASHBOARD_PUBLIC: "true"
@@ -228,7 +226,7 @@ cargo run --release --locked
 
 ## Running in Docker
 
-The examples pin `:0.7.0` for Linux AMD64 and ARM64. Use `:develop` to try the latest build from `main`.
+The examples pin `:0.8.0` for Linux AMD64 and ARM64. Use `:develop` to try the latest build from `main`.
 
 **Upgrading from v0.4.0:** Check your [gateway key](#managing-api-keys) and [upstream URLs](#configuration) before restarting. Weak gateway keys now prevent startup. For servers outside the allowed private networks, switch to HTTPS.
 
@@ -245,7 +243,7 @@ docker run --rm --read-only --cap-drop=ALL -p 127.0.0.1:8080:8080 \
   -e GATEWAY_API_KEY \
   -e OMLX1_ENDPOINT -e OMLX1_API_KEY -e OMLX1_PREFIX -e OMLX1_ALLOW_HTTP \
   -e OMLX2_ENDPOINT -e OMLX2_API_KEY -e OMLX2_PREFIX -e OMLX2_ALLOW_HTTP \
-  ghcr.io/st3fan/omlx-gateway:0.7.0
+  ghcr.io/st3fan/omlx-gateway:0.8.0
 ```
 
 ## Running from Docker Compose
@@ -255,7 +253,7 @@ Use the same exports as [Docker](#running-in-docker). Save this as `compose.yaml
 ```yaml
 services:
   gateway:
-    image: ghcr.io/st3fan/omlx-gateway:0.7.0
+    image: ghcr.io/st3fan/omlx-gateway:0.8.0
     read_only: true
     cap_drop: [ALL]
     ports:
