@@ -72,28 +72,23 @@ struct Model {
     metadata: Map<String, Value>,
 }
 
-pub struct Route {
-    pub index: usize,
-    pub original: Option<String>,
-    embedding: bool,
+pub struct Advertisement {
+    index: usize,
+    pub embedding: bool,
 }
 
 pub struct Snapshot {
     models: Catalog,
-    routes: HashMap<String, Route>,
+    pub advertised: HashMap<String, Advertisement>,
     ambiguous: usize,
 }
 
 impl Snapshot {
-    pub fn into_chat_models(mut self) -> Catalog {
-        self.models.data.retain(|m| !self.routes[&m.id].embedding);
+    pub fn into_chat_models(mut self) -> (Catalog, HashMap<String, Advertisement>) {
         self.models
-    }
-
-    pub fn into_route(mut self, id: &str, embedding: bool) -> Option<Route> {
-        self.routes
-            .remove(id)
-            .filter(|route| route.embedding == embedding)
+            .data
+            .retain(|m| !self.advertised[&m.id].embedding);
+        (self.models, self.advertised)
     }
 }
 
@@ -112,10 +107,9 @@ pub async fn discover(backends: &[Backend]) -> Result<Snapshot, String> {
     let mut data = Vec::new();
     for (index, catalog) in catalogs.into_iter().enumerate() {
         for mut model in catalog.data {
-            let original = backends[index].prefix.as_ref().map(|prefix| {
-                let public = format!("{prefix}/{}", model.id);
-                std::mem::replace(&mut model.id, public)
-            });
+            if let Some(prefix) = &backends[index].prefix {
+                model.id = format!("{prefix}/{}", model.id);
+            }
             // Even an unsupported model type makes a matching public ID ambiguous.
             let count = counts.entry(model.id.clone()).or_insert(0);
             *count += 1;
@@ -127,14 +121,7 @@ pub async fn discover(backends: &[Backend]) -> Result<Snapshot, String> {
                     Some("embedding") => true,
                     _ => continue,
                 };
-                routes.insert(
-                    model.id.clone(),
-                    Route {
-                        index,
-                        original,
-                        embedding,
-                    },
-                );
+                routes.insert(model.id.clone(), Advertisement { index, embedding });
                 data.push(model);
             }
         }
@@ -145,7 +132,7 @@ pub async fn discover(backends: &[Backend]) -> Result<Snapshot, String> {
             object: "list".into(),
             data,
         },
-        routes,
+        advertised: routes,
         ambiguous: counts.values().filter(|&&count| count > 1).count(),
     })
 }
@@ -153,7 +140,7 @@ pub async fn discover(backends: &[Backend]) -> Result<Snapshot, String> {
 pub fn startup_summary(backends: &[Backend], snapshot: &Snapshot) -> String {
     let mut ids = vec![Vec::new(); backends.len()];
     for model in &snapshot.models.data {
-        let route = &snapshot.routes[&model.id];
+        let route = &snapshot.advertised[&model.id];
         ids[route.index].push((model.id.as_str(), route.embedding));
     }
     let ambiguous = snapshot.ambiguous;
@@ -180,11 +167,7 @@ pub fn startup_summary(backends: &[Backend], snapshot: &Snapshot) -> String {
         }
     }
     if ambiguous > 0 {
-        writeln!(
-            out,
-            "\nAmbiguous IDs excluded: {ambiguous}. Set distinct OMLX<N>_PREFIX values."
-        )
-        .unwrap();
+        writeln!(out, "\nAmbiguous IDs excluded: {ambiguous}.").unwrap();
     }
     write!(out, "\nTotal: models={total}  servers={}", backends.len()).unwrap();
     out
