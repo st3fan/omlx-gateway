@@ -53,6 +53,42 @@ impl Dashboard {
     }
 }
 
+fn build_links(revision: &str, tag: &str) -> String {
+    const REPO: &str = "https://github.com/st3fan/omlx-gateway";
+    if revision.len() != 40 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return String::new();
+    }
+    let short = &revision[..7];
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    let release = if version.len() <= 128
+        && version.split('.').count() == 3
+        && version.split('.').all(|part| {
+            !part.is_empty()
+                && (part == "0" || !part.starts_with('0'))
+                && part.bytes().all(|b| b.is_ascii_digit())
+        }) {
+        format!(r#"<a href="{REPO}/releases/tag/{tag}">v{version}</a> · "#)
+    } else {
+        String::new()
+    };
+    format!(r#"<span class="build">{release}<a href="{REPO}/commit/{revision}">{short}</a></span>"#)
+}
+
+#[test]
+fn dashboard_links_only_to_valid_build_metadata() {
+    let revision = "ee61b38ff1560727f0d8c178a75112d53267f407";
+    for tag in ["v0.9.0", "0.9.0"] {
+        let links = build_links(revision, tag);
+        assert!(links.contains(&format!(r#"/releases/tag/{tag}">v0.9.0</a>"#)));
+        assert!(links.contains(&format!(r#"/commit/{revision}">ee61b38</a>"#)));
+    }
+    let develop = build_links(revision, "");
+    assert!(!develop.contains("/releases/"));
+    assert_eq!(build_links(revision, "v0.9.0\"><script>"), develop);
+    assert!(build_links("", "v0.9.0").is_empty());
+    assert!(build_links(&"<".repeat(40), "v0.9.0").is_empty());
+}
+
 pub async fn homepage(State(dashboard): State<Arc<Dashboard>>, headers: HeaderMap) -> Response {
     if let Some(credential) = &dashboard.credential
         && !crate::authorized(&headers, "Basic", credential)
@@ -75,7 +111,15 @@ pub async fn homepage(State(dashboard): State<Arc<Dashboard>>, headers: HeaderMa
             .replace('<', "\\u003c")
             .replace('>', "\\u003e")
             .replace('&', "\\u0026");
-        Ok::<_, rusqlite::Error>(include_str!("dashboard.html").replace("__USAGE_JSON__", &data))
+        let links = build_links(
+            option_env!("GATEWAY_REVISION").unwrap_or_default(),
+            option_env!("GATEWAY_RELEASE_TAG").unwrap_or_default(),
+        );
+        Ok::<_, rusqlite::Error>(
+            include_str!("dashboard.html")
+                .replace("__BUILD_LINKS__", &links)
+                .replace("__USAGE_JSON__", &data),
+        )
     })
     .await;
     const POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";

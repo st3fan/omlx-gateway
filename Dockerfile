@@ -7,6 +7,8 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
 RUN mkdir -m 0700 /usage
+ARG GATEWAY_REVISION
+ARG GATEWAY_RELEASE_TAG
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target,sharing=locked \
     CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked --bin omlx-gateway && \

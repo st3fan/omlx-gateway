@@ -1028,7 +1028,27 @@ async fn docker_smoke() {
     ] {
         assert!(!logs.contains(private));
     }
-    let public = dashboard_data(client.get(format!("http://{address}/"))).await;
+    let homepage = format!("http://{address}/");
+    if let Ok(revision) = std::env::var("GITHUB_SHA") {
+        let html = client
+            .get(&homepage)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let header = html.split_once("</header>").unwrap().0;
+        assert!(header.contains(&format!(r#"/commit/{revision}">{}</a>"#, &revision[..7])));
+        if std::env::var("GITHUB_EVENT_NAME").as_deref() == Ok("release") {
+            let tag = std::env::var("GITHUB_REF_NAME").unwrap();
+            let version = tag.trim_start_matches('v');
+            assert!(header.contains(&format!(r#"/releases/tag/{tag}">v{version}</a>"#)));
+        } else {
+            assert!(!header.contains("/releases/tag/"));
+        }
+    }
+    let public = dashboard_data(client.get(&homepage)).await;
     drop(container);
     let (_replacement, address, _) = start(&format!("GATEWAY_DASHBOARD_PASSWORD={OPERATOR}")).await;
     let base = format!("http://{address}");
