@@ -67,6 +67,9 @@ jobs:
           context: .
           platforms: linux/amd64
           tags: omlx-gateway:ci
+          build-args: |
+            GATEWAY_REVISION=${{ github.sha }}
+            GATEWAY_RELEASE_TAG=${{ github.event_name == 'release' && github.ref_name || '' }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}

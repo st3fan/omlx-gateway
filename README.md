@@ -154,6 +154,8 @@ Rotate keys every 90 days or sooner if the issuer requires it. **If you suspect 
 
 By default the gateway keeps no usage history and `/` returns `404`. To enable the homepage, choose [password protection](#private-dashboard) or [public access](#public-dashboard). Both modes use the same history and require a writable directory.
 
+The top-left header links to the running image’s GitHub release and commit. `develop` images show only the short commit. Builds without an embedded revision omit the line. These details are also visible on public dashboards. The page contacts GitHub only when you follow a link.
+
 For a local build, set the directory before starting the gateway:
 
 ```sh
