@@ -7,24 +7,32 @@ use serde_json::{Value, json};
 
 type Server = (String, String);
 
-fn environment() -> [Server; 2] {
-    let names = [
-        "OMLX1_ENDPOINT",
-        "OMLX1_API_KEY",
-        "OMLX2_ENDPOINT",
-        "OMLX2_API_KEY",
-    ];
-    let values = names.map(|name| env::var(name).unwrap_or_default());
-    let missing: Vec<_> = names
-        .into_iter()
-        .zip(&values)
-        .filter_map(|(name, value)| value.trim().is_empty().then_some(name))
-        .collect();
-    assert!(missing.is_empty(), "missing: {}", missing.join(", "));
-    let [a, first, b, second] = values;
-    assert!(a.starts_with("https://"), "invalid OMLX1_ENDPOINT");
-    assert!(b.starts_with("https://"), "invalid OMLX2_ENDPOINT");
-    [(a, first), (b, second)]
+fn environment(count: usize) -> Vec<Server> {
+    (1..=count)
+        .map(|number| {
+            let endpoint_name = format!("OMLX{number}_ENDPOINT");
+            let key_name = format!("OMLX{number}_API_KEY");
+            let endpoint = env::var(&endpoint_name).unwrap_or_default();
+            let key = env::var(&key_name).unwrap_or_default();
+            assert!(!endpoint.trim().is_empty(), "missing: {endpoint_name}");
+            assert!(!key.trim().is_empty(), "missing: {key_name}");
+            let valid_endpoint = reqwest::Url::parse(&endpoint).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && url.path() == "/"
+            });
+            assert!(valid_endpoint, "invalid {endpoint_name}");
+            assert!(
+                key.bytes().all(|b| b.is_ascii_graphic() && b != b','),
+                "invalid {key_name}"
+            );
+            (endpoint, key)
+        })
+        .collect()
 }
 
 // Never include reqwest errors, server responses or configuration values in diagnostics.
@@ -120,21 +128,27 @@ async fn stream(response: Response, model: &Value) {
 }
 
 #[tokio::test]
-#[ignore = "requires explicit permission to run inference on both oMLX servers"]
-async fn two_live_servers() {
-    exercise([None, None]).await;
+#[ignore = "requires explicit permission to run inference on oMLX server 1"]
+async fn single_live_server_without_prefix() {
+    exercise(&[None]).await;
 }
 
 #[tokio::test]
 #[ignore = "requires explicit permission to run inference on both oMLX servers with prefixes"]
 async fn two_live_servers_with_prefixes() {
-    exercise(prefixes()).await;
+    exercise(&prefixes()).await;
 }
 
 fn prefixes() -> [Option<String>; 2] {
     let prefixes = ["OMLX1_PREFIX", "OMLX2_PREFIX"].map(|name| {
         let prefix = env::var(name).unwrap_or_default();
         assert!(!prefix.is_empty(), "missing: {name}");
+        assert!(
+            prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+            "invalid {name}"
+        );
         Some(prefix)
     });
     assert!(
@@ -158,10 +172,8 @@ fn is_qwen(m: &&Advertisement) -> bool {
         .is_some_and(|id| id.to_ascii_lowercase().contains("qwen"))
 }
 
-async fn setup(
-    prefixes: &[Option<String>; 2],
-) -> (Client, [Server; 2], Server, Vec<Advertisement>) {
-    let servers = environment();
+async fn setup(prefixes: &[Option<String>]) -> (Client, Vec<Server>, Server, Vec<Advertisement>) {
+    let servers = environment(prefixes.len());
     let client = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -178,7 +190,9 @@ async fn setup(
             prefix: prefix.clone(),
             allow_http: false,
         });
-    let (app, _) = omlx_gateway::gateway(&key, upstreams).await.unwrap();
+    let (app, _) = omlx_gateway::gateway(&key, upstreams)
+        .await
+        .unwrap_or_else(|_| panic!("gateway startup failed"));
     let gateway = (common::serve(app).await, key);
     let mut advertised = Vec::new();
     for (index, server) in servers.iter().enumerate() {
@@ -212,54 +226,53 @@ async fn setup(
 #[tokio::test]
 #[ignore = "requires explicit permission to run live embedding inference"]
 async fn live_embeddings() {
-    for labels in [[None, None], prefixes()] {
-        let (client, servers, gateway, advertised) = setup(&labels).await;
-        let model = advertised
-            .iter()
-            .find(|m| m.original["model_type"] == "embedding")
-            .expect("no unique embedding model");
+    let (client, servers, gateway, advertised) = setup(&prefixes()).await;
+    let model = advertised
+        .iter()
+        .find(|m| m.original["model_type"] == "embedding")
+        .expect("no unique embedding model");
+    // Inference must work before the first gateway list call.
+    for (encoding, input, count, truncation) in [
+        ("float", json!("hello"), 1, None),
+        ("float", json!("hello"), 1, Some(false)),
+        ("base64", json!(["hello", "world"]), 2, Some(true)),
+        ("base64", json!(["hello", "world"]), 2, Some(false)),
+    ] {
+        let request = |(url, key): &Server, id: &Value| {
+            let mut body =
+                json!({"model":id, "input":input, "encoding_format":encoding, "dimensions":16});
+            if let Some(flag) = truncation {
+                body["truncation"] = json!(flag);
+            }
+            client
+                .post(format!("{}/v1/embeddings", url.trim_end_matches('/')))
+                .bearer_auth(key)
+                .json(&body)
+        };
+        let direct = send(request(&servers[model.server], &model.original["id"])).await;
+        let routed = send(request(&gateway, &model.public_id)).await;
+        assert!(routed.headers()["cache-control"] == "no-store");
+        let direct = direct
+            .json::<Value>()
+            .await
+            .unwrap_or_else(|_| panic!("invalid direct embeddings"));
+        let body = routed
+            .json::<Value>()
+            .await
+            .unwrap_or_else(|_| panic!("invalid routed embeddings"));
+        assert!(body["object"] == "list" && body["model"] == model.public_id);
+        assert!(body["data"].as_array().is_some_and(|v| v.len() == count));
         assert!(
-            models(&client, &gateway)
-                .await
-                .iter()
-                .all(|m| m["id"] != model.public_id)
+            body["data"] == direct["data"] && body["usage"] == direct["usage"],
+            "direct and routed embeddings differ"
         );
-        for (encoding, input, count, truncation) in [
-            ("float", json!("hello"), 1, None),
-            ("float", json!("hello"), 1, Some(false)),
-            ("base64", json!(["hello", "world"]), 2, Some(true)),
-            ("base64", json!(["hello", "world"]), 2, Some(false)),
-        ] {
-            let request = |(url, key): &Server, id: &Value| {
-                let mut body =
-                    json!({"model":id, "input":input, "encoding_format":encoding, "dimensions":16});
-                if let Some(flag) = truncation {
-                    body["truncation"] = json!(flag);
-                }
-                client
-                    .post(format!("{}/v1/embeddings", url.trim_end_matches('/')))
-                    .bearer_auth(key)
-                    .json(&body)
-            };
-            let direct = send(request(&servers[model.server], &model.original["id"])).await;
-            let routed = send(request(&gateway, &model.public_id)).await;
-            assert!(routed.headers()["cache-control"] == "no-store");
-            let direct = direct
-                .json::<Value>()
-                .await
-                .unwrap_or_else(|_| panic!("invalid direct embeddings"));
-            let body = routed
-                .json::<Value>()
-                .await
-                .unwrap_or_else(|_| panic!("invalid routed embeddings"));
-            assert!(body["object"] == "list" && body["model"] == model.public_id);
-            assert!(body["data"].as_array().is_some_and(|v| v.len() == count));
-            assert!(
-                body["data"] == direct["data"] && body["usage"] == direct["usage"],
-                "direct and routed embeddings differ"
-            );
-        }
     }
+    assert!(
+        models(&client, &gateway)
+            .await
+            .iter()
+            .all(|m| m["id"] != model.public_id)
+    );
 }
 
 #[tokio::test]
@@ -355,27 +368,14 @@ async fn live_responses() {
     }
 }
 
-async fn exercise(prefixes: [Option<String>; 2]) {
-    let (client, servers, gateway, advertised) = setup(&prefixes).await;
+async fn exercise(prefixes: &[Option<String>]) {
+    let (client, servers, gateway, advertised) = setup(prefixes).await;
     let expected: Vec<_> = advertised
         .iter()
         .filter(|m| matches!(m.original["model_type"].as_str(), Some("llm" | "vlm")))
         .collect();
-    let actual = models(&client, &gateway).await;
-    assert!(expected.len() == actual.len());
-    for entry in &expected {
-        let model = actual
-            .iter()
-            .find(|model| model["id"] == entry.public_id)
-            .expect("missing public model ID");
-        // oMLX generates a fresh `created` timestamp for each discovery request.
-        assert!(
-            ["model_type", "max_model_len", "owned_by", "object"]
-                .iter()
-                .all(|&field| model[field] == entry.original[field])
-        );
-    }
 
+    // Direct catalogs select safe fixtures, but inference needs no gateway list call.
     for (index, server) in servers.iter().enumerate() {
         let number = index + 1;
         let selected = expected
@@ -405,6 +405,20 @@ async fn exercise(prefixes: [Option<String>; 2]) {
         routed["stream"] = json!(true);
         stream(chat(&client, server, &request).await, &direct["model"]).await;
         stream(chat(&client, &gateway, &routed).await, returned_id).await;
+    }
+    let actual = models(&client, &gateway).await;
+    assert!(expected.len() == actual.len());
+    for entry in &expected {
+        let model = actual
+            .iter()
+            .find(|model| model["id"] == entry.public_id)
+            .expect("missing public model ID");
+        // oMLX generates a fresh `created` timestamp for each discovery request.
+        assert!(
+            ["model_type", "max_model_len", "owned_by", "object"]
+                .iter()
+                .all(|&field| model[field] == entry.original[field])
+        );
     }
     eprintln!("tool call and synthetic result");
     let tool_model = expected

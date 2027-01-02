@@ -55,7 +55,7 @@ export OMLX2_PREFIX=MacStudio
 | `OMLX<N>_ENDPOINT` | Per server | HTTP(S) origin with optional port, **without** `/v1`. Use HTTPS for remote servers. |
 | `OMLX<N>_API_KEY` | Per server | That server’s inference key. |
 | `OMLX<N>_ALLOW_HTTP` | No | `false` by default. Set `true` to allow plaintext HTTP to any address for this server only. |
-| `OMLX<N>_PREFIX` | No | Case-sensitive label: ASCII letters, digits, `-`, `_` or `.`. Omit to keep original IDs. |
+| `OMLX<N>_PREFIX` | For multiple servers | Distinct nonempty case-sensitive label per server: ASCII letters, digits, `-`, `_` or `.`. Only a single server may omit it to keep original IDs. |
 | `GATEWAY_BIND_ADDR` | No | `IP:port`. Defaults to `127.0.0.1:8080` locally and `0.0.0.0:8080` inside Docker. |
 | `GATEWAY_USAGE_DIR` | No | Existing private writable directory for [SQLite call history](#model-usage). Requires a dashboard password or explicit public access. |
 | `GATEWAY_DASHBOARD_PASSWORD` | No | Separate operator password. Same strength requirements as `GATEWAY_API_KEY`. Requires `GATEWAY_USAGE_DIR`. |
@@ -67,9 +67,17 @@ By default, HTTP works only on loopback, private IPv4 networks (`10.0.0.0/8`, `1
 
 **HTTP exposes the upstream key, prompts and responses to anyone who can observe the connection.** Prefer HTTPS. Only set `OMLX2_ALLOW_HTTP=true`, for example, if you accept that risk for server 2.
 
-If both servers offer `Qwen3-8B`, the example gives you `MacBookPro/Qwen3-8B` and `MacStudio/Qwen3-8B`. The gateway excludes duplicate IDs.
+If both servers offer `Qwen3-8B`, the example gives you `MacBookPro/Qwen3-8B` and `MacStudio/Qwen3-8B`. Discovery excludes duplicate public IDs, including duplicate advertisements within one server.
 
-The gateway checks all servers in parallel at startup and for each valid model list or inference request. Model and alias changes take effect on the next request. Restart only after changing environment variables. If any server fails discovery, the gateway refuses to start or returns `502` for that request.
+The gateway checks all servers in parallel at startup and on each authenticated `GET /v1/models`. Lists are always live, never cached or partial. If any server fails discovery, startup fails or that list request returns `502`.
+
+Inference does not fetch catalogs or require a prior list call. Chat, text completions, Responses and embeddings route by the exact configured prefix. The gateway strips only that prefix and `/`, preserving the rest of the ID, including embedded slashes. A single unprefixed server receives the whole ID. Missing or unknown required prefixes and empty suffixes are rejected locally. Only the selected server receives inference, with no retries or failover. Once startup succeeds, an unavailable server or a failed list does not block inference on another server. Restart after changing environment variables.
+
+**Disable oMLX's `model_fallback` setting when exact model selection matters.** oMLX, not the gateway, checks model existence, aliases and endpoint capability. It may resolve nonexact names or silently run its default LLM when fallback is enabled. An ID absent from discovery can still be sent upstream; a rewritten response ID identifies what the client requested, not proof of which model ran. Upstream `404` and other allowed client errors retain their status with sanitized bodies; upstream authentication failures, server errors and timeouts remain private.
+
+### Migrating existing multi-server configurations
+
+Before upgrading, assign every server a distinct valid `OMLX<N>_PREFIX`, as in the example above. Update all client model IDs, including explicitly configured chat, text, Responses and embedding IDs, from `original-id` to `prefix/original-id`. Recreate containers with the new environment and refresh client discovery. Unprefixed, mixed prefixed/unprefixed and duplicate-prefix multi-server configurations now fail validation before network access. A single server can remain unprefixed. Changing public IDs creates separate usage histories; existing history is not renamed or merged.
 
 **Redact startup logs before sharing.** They list model IDs, server hostnames and the last two characters of each upstream key. Keys of two characters or fewer stay fully masked.
 
@@ -201,6 +209,8 @@ To restore the login, replace `GATEWAY_DASHBOARD_PUBLIC` with the password setti
 
 Select a metric, model or period. **Last hour** shows one bar per minute. **Last 24 hours** and **Last 7 days** show one bar per hour. These windows end when you load the page. Longer ranges use UTC calendar days. Select a bar or day to see each model’s share. Reload to refresh. Each exact public ID has its own history, even after removal from discovery.
 
+Only exact, unique, endpoint-compatible IDs verified at startup or the latest successful complete discovery receive model attribution in history and request logs. Other calls keep their model unset, even on success, and do not appear in the charts. Newly added models work immediately, but require a successful `GET /v1/models` or restart for future attribution. Failed discovery leaves prior attribution intact; it never supplies cached list responses or controls routing. Attribution identifies the advertised ID requested, not proof of the model oMLX ran.
+
 - A session starts on the first successful inference after startup or after 30 minutes without a success for that ID. Clients share this estimate. Midnight does not split a session.
 - Each successful inference counts once at completion. This includes an embedding batch and a valid `incomplete` Responses result. Streams must finish cleanly with `[DONE]` for chat or text, or a terminal Responses event. Discovery, errors and interrupted streams have history rows but do not count toward model totals.
 - If an unprefixed chat reply or one of its stream events exceeds the 4 MiB inspection limit, the gateway passes it through, records the call as `unverified` and excludes it from the charts.
@@ -225,7 +235,7 @@ GROUP BY endpoint, streaming;
 
 SQLite is bundled into the executable. Use a dedicated private directory for one gateway at a time. The `calls` table in `usage.db` keeps **one row per authenticated call to a known API route, indefinitely**. The database grows with traffic. Unset `GATEWAY_USAGE_DIR`, `GATEWAY_DASHBOARD_PASSWORD` and `GATEWAY_DASHBOARD_PUBLIC` to stop collecting without deleting history. The gateway leaves daily JSON files from earlier development builds untouched and does not import them.
 
-Each row contains the UTC completion time (Unix milliseconds), matched endpoint, routed public model ID if known, HTTP status if available, outcome, whether the reply streamed, reported input, output and total tokens, elapsed milliseconds and a session-start flag. `first_token_ms` measures time from authentication to the first observed nonempty streamed text, reasoning or tool-argument delta. It is `NULL` when the gateway cannot observe it, including for non-streaming replies. An interrupted stream can have HTTP status `200`.
+Each row contains the UTC completion time (Unix milliseconds), matched endpoint, attributed public model ID if verified, HTTP status if available, outcome, whether the reply streamed, reported input, output and total tokens, elapsed milliseconds and a session-start flag. `first_token_ms` measures time from authentication to the first observed nonempty streamed text, reasoning or tool-argument delta. It is `NULL` when the gateway cannot observe it, including for non-streaming replies. An interrupted stream can have HTTP status `200`.
 
 The database excludes homepage visits, authentication failures and internal discovery probes. It stores no prompts, replies, vectors, unrecognized model strings, raw URLs, credentials, IP addresses or client identifiers. Only aggregates reach the browser.
 

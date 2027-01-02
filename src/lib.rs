@@ -5,7 +5,11 @@ mod usage;
 
 pub use usage::UsageConfig;
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, RwLock},
+    time::Instant,
+};
 
 use axum::{
     Extension, Json, Router,
@@ -40,15 +44,9 @@ pub struct Upstream {
 struct Gateway {
     key: String,
     backends: Vec<Backend>,
+    // Only for log and usage attribution. Dispatch never depends on discovery.
+    advertised: RwLock<HashMap<String, catalog::Advertisement>>,
     usage: Option<Arc<usage::Dashboard>>,
-}
-
-impl Gateway {
-    async fn snapshot(&self) -> Result<catalog::Snapshot, Response> {
-        catalog::discover(&self.backends)
-            .await
-            .map_err(|_| error(StatusCode::BAD_GATEWAY, "Model catalog unavailable"))
-    }
 }
 
 pub async fn gateway(
@@ -103,6 +101,14 @@ pub async fn gateway_with_usage(
     if backends.is_empty() {
         return Err("set OMLX1_ENDPOINT and OMLX1_API_KEY".into());
     }
+    if backends.len() > 1 {
+        let mut prefixes = HashSet::new();
+        for (number, backend) in (1..).zip(&backends) {
+            if !backend.prefix.as_ref().is_some_and(|p| prefixes.insert(p)) {
+                return Err(format!("set a unique OMLX{number}_PREFIX for each server"));
+            }
+        }
+    }
     let usage = if let Some(config) = usage {
         if let UsageConfig::Private { password, .. } = &config
             && (!strong(password) || password == key || backends.iter().any(|b| &b.key == password))
@@ -125,6 +131,7 @@ pub async fn gateway_with_usage(
     let state = Arc::new(Gateway {
         key: key.into(),
         backends,
+        advertised: RwLock::new(snapshot.advertised),
         usage,
     });
     let mut app = Router::new()
@@ -197,7 +204,12 @@ async fn authenticate(
 async fn models_list(
     State(gateway): State<Arc<Gateway>>,
 ) -> Result<Json<catalog::Catalog>, Response> {
-    Ok(Json(gateway.snapshot().await?.into_chat_models()))
+    let snapshot = catalog::discover(&gateway.backends)
+        .await
+        .map_err(|_| error(StatusCode::BAD_GATEWAY, "Model catalog unavailable"))?;
+    let (models, advertised) = snapshot.into_chat_models();
+    *gateway.advertised.write().unwrap() = advertised;
+    Ok(Json(models))
 }
 
 fn parse_object<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Option<T> {
@@ -232,24 +244,42 @@ async fn infer(
         };
         return error(StatusCode::BAD_REQUEST, message);
     };
-    let snapshot = match gateway.snapshot().await {
-        Ok(snapshot) => snapshot,
-        Err(response) => return response,
+    let (index, original) = if gateway.backends[0].prefix.is_none() {
+        (0, model.as_str())
+    } else {
+        let Some((prefix, original)) = model.split_once('/') else {
+            return error(StatusCode::NOT_FOUND, "Missing model prefix");
+        };
+        let Some(index) = gateway
+            .backends
+            .iter()
+            .position(|b| b.prefix.as_deref() == Some(prefix))
+        else {
+            return error(StatusCode::NOT_FOUND, "Unknown model prefix");
+        };
+        (index, original)
     };
+    if original.trim().is_empty() {
+        return error(StatusCode::NOT_FOUND, "Missing model ID");
+    }
     let embedding = matches!(kind, Inference::Embeddings { .. });
-    let Some(route) = snapshot.into_route(&model, embedding) else {
-        return error(StatusCode::NOT_FOUND, "Unknown or ambiguous model");
-    };
+    let verified = gateway
+        .advertised
+        .read()
+        .unwrap()
+        .get(&model)
+        .is_some_and(|ad| ad.embedding == embedding);
     let mut tracker = pending.and_then(|p| p.take());
-    if let Some(t) = &mut tracker {
+    if verified && let Some(t) = &mut tracker {
         t.routed(&model);
     }
-    let backend = &gateway.backends[route.index];
+    let backend = &gateway.backends[index];
     let mut url = backend.origin.clone();
     url.set_path(path.as_str());
-    let mut body = match &route.original {
-        Some(original) => translate::replace(&body, range, original),
-        None => body,
+    let mut body = if backend.prefix.is_some() {
+        translate::replace(&body, range, original)
+    } else {
+        body
     };
     if let Some(tracker) = &mut tracker
         && matches!(kind, Inference::Chat | Inference::Text)
@@ -266,15 +296,15 @@ async fn infer(
         .body(body)
         .send()
         .await;
-    let public_id = (embedding || route.original.is_some()).then_some(model.as_str());
+    let public_id = (embedding || backend.prefix.is_some()).then_some(model.as_str());
     let mut response = relay(upstream, public_id, kind, &mut tracker).await;
     if let Some(tracker) = tracker {
         tracker.finish(response.status()).await;
     }
-    if matches!(kind, Inference::Chat | Inference::Text) {
+    if verified && matches!(kind, Inference::Chat | Inference::Text) {
         response.extensions_mut().insert(Routed {
             model,
-            backend: route.index + 1,
+            backend: index + 1,
         });
     }
     response
