@@ -270,7 +270,7 @@ docker run --platform linux/amd64 --rm --read-only --cap-drop=ALL -p 127.0.0.1:8
   -e GATEWAY_API_KEY \
   -e OMLX1_ENDPOINT -e OMLX1_API_KEY -e OMLX1_PREFIX -e OMLX1_ALLOW_HTTP \
   -e OMLX2_ENDPOINT -e OMLX2_API_KEY -e OMLX2_PREFIX -e OMLX2_ALLOW_HTTP \
-  ghcr.io/st3fan/omlx-gateway:0.9.0
+  ghcr.io/st3fan/omlx-gateway:0.10.0
 ```
 
 ## Running from Docker Compose
@@ -280,7 +280,7 @@ Use the same exports as [Docker](#running-in-docker). Save this as `compose.yaml
 ```yaml
 services:
   gateway:
-    image: ghcr.io/st3fan/omlx-gateway:0.9.0
+    image: ghcr.io/st3fan/omlx-gateway:0.10.0
     platform: linux/amd64
     read_only: true
     cap_drop: [ALL]
